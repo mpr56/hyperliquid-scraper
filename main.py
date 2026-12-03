@@ -6,6 +6,7 @@ import asyncio
 import logging
 import signal
 import time
+from datetime import datetime, timedelta, timezone
 
 from dotenv import load_dotenv
 from hyperliquid.info import Info
@@ -15,6 +16,7 @@ from alerts import Alerts
 from config import Config, load_config, load_secrets, require_live_secrets
 from engine import Engine
 from paper import PaperExecutor
+from report import build_report
 from state import StateReader
 from store import Store
 from watcher import LeaderWatcher
@@ -125,8 +127,25 @@ async def run(cfg: Config, once: bool) -> None:
     alerts.send("copybot stopped")
 
 
+def seconds_until_next_report(now: datetime) -> float:
+    """Seconds until the next 00:05 UTC."""
+    target = now.replace(hour=0, minute=5, second=0, microsecond=0)
+    if target <= now:
+        target += timedelta(days=1)
+    return (target - now).total_seconds()
+
+
 def extra_tasks(cfg: Config, store: Store, alerts: Alerts, stop: asyncio.Event) -> list:
-    return []
+    async def daily_report() -> None:
+        while not stop.is_set():
+            await asyncio.sleep(seconds_until_next_report(datetime.now(timezone.utc)))
+            yesterday = datetime.now(timezone.utc).date() - timedelta(days=1)
+            try:
+                alerts.send(build_report(store, yesterday, [l.name for l in cfg.leaders], cfg.mode))
+            except Exception:  # noqa: BLE001
+                log.exception("daily report failed")
+
+    return [daily_report]
 
 
 def main() -> None:
