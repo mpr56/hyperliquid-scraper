@@ -210,3 +210,79 @@ def test_engine_stop_sync_failure_does_not_abort_pass(env):
     assert env["paper"].positions()["ETH"].szi == pytest.approx(0.005)
     assert any("stop" in e for e in r.errors)
     assert env["store"].meta_get("last_ok_ms") == str(env["clock"].t)
+
+
+class FailAfterExecute(FlakyExecutor):
+    """positions() works until an order has gone out, then times out once."""
+
+    def __init__(self, inner):
+        super().__init__(inner, None)
+        self.armed = False
+
+    def execute(self, intent, market):
+        self.armed = True
+        return self.inner.execute(intent, market)
+
+    def positions(self):
+        if self.armed:
+            self.armed = False
+            raise TimeoutError("read timed out")
+        return self.inner.positions()
+
+
+def test_engine_failure_after_orders_keeps_copy(env):
+    # review I1: a timeout after the order must not leave the copy unsaved (next pass would unwind it)
+    env["eng"].executor = FailAfterExecute(env["paper"])
+    env["step"]({})
+    with pytest.raises(TimeoutError):
+        env["step"]({"ETH": 400})
+    assert env["paper"].positions()["ETH"].szi == pytest.approx(0.02)
+    assert any("error" in m.lower() for m in env["alerts"].msgs)
+    r = env["step"]({"ETH": 400})
+    assert r.fresh and r.intents == []
+    assert env["paper"].positions()["ETH"].szi == pytest.approx(0.02)
+
+
+class FailEquityAfterStop(FlakyExecutor):
+    def __init__(self, inner):
+        super().__init__(inner, None)
+        self.fail_next_equity = False
+
+    def stopped_coins(self, markets):
+        hit = self.inner.stopped_coins(markets)
+        if hit:
+            self.fail_next_equity = True
+        return hit
+
+    def equity(self):
+        if self.fail_next_equity:
+            self.fail_next_equity = False
+            raise TimeoutError("read timed out")
+        return self.inner.equity()
+
+
+def test_engine_stop_lock_survives_later_failure(env):
+    # review C1: lock must be saved even if a later read in the same pass fails
+    env["eng"].executor = FailEquityAfterStop(env["paper"])
+    env["step"]({})
+    env["step"]({"ETH": -400})
+    env["reader"].mids["ETH"] = 3300.0
+    with pytest.raises(TimeoutError):
+        env["step"]({"ETH": -400})
+    assert env["paper"].positions() == {}
+    r = env["step"]({"ETH": -400})
+    assert r.intents == []
+    assert env["paper"].positions() == {}
+
+
+def test_engine_repeat_order_error_alerted_once(env):
+    class AlwaysFail(FlakyExecutor):
+        def execute(self, intent, market):
+            raise RuntimeError("Order must have minimum value of $10")
+
+    env["eng"].executor = AlwaysFail(env["paper"], None)
+    env["step"]({})
+    env["step"]({"ETH": 400})
+    env["step"]({"ETH": 400})
+    env["step"]({"ETH": 400})
+    assert sum("ORDER ERROR" in m for m in env["alerts"].msgs) == 1

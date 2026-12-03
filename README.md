@@ -50,7 +50,9 @@ Without these, alerts only go to the log.
       An agent wallet **can trade but cannot withdraw**.
    3. Put the agent's private key in `HL_AGENT_KEY` and your **main** wallet address in `HL_ACCOUNT_ADDRESS`.
       Never put your main wallet's key anywhere.
-   4. Set `mode: live` and **watch the first few copies by hand**.
+   4. Set `mode: live` **and a new `db_path`** (e.g. `copybot-live.db`), then **watch the first few copies by
+      hand**. The bot refuses to run live on the paper database, because replaying weeks-old paper copies into a
+      fresh live account would mean buying them all at today's price. The live run starts with its own baseline.
 
 `python main.py --once` runs a single pass and exits (handy for checking config).
 

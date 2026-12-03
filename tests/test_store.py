@@ -56,3 +56,13 @@ def test_orders_and_skips_between():
     assert orders[0]["fee"] == 0.02 and orders[0]["reduce_only"] is False
     skips = s.skips_between(0, 200)
     assert skips == [{"time_ms": 150, "coin": "HYPE", "reason": "below_min", "delta": -0.1}]
+
+
+def test_claim_mode_refuses_other_mode():
+    import pytest
+
+    s = Store(":memory:")
+    s.claim_mode("paper")
+    s.claim_mode("paper")  # same mode again is fine
+    with pytest.raises(ValueError, match="paper"):
+        s.claim_mode("live")

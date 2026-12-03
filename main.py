@@ -31,6 +31,7 @@ def base_url(cfg: Config) -> str:
 def build(cfg: Config):
     secrets = load_secrets()
     store = Store(cfg.db_path)
+    store.claim_mode(cfg.mode)
     alerts = Alerts(secrets.telegram_token, secrets.telegram_chat_id)
     reader = StateReader(Info(base_url(cfg), skip_ws=True))
     if cfg.mode == "tracker":
@@ -41,7 +42,7 @@ def build(cfg: Config):
         require_live_secrets(secrets)
         from executor import build_live_executor
 
-        executor = build_live_executor(cfg, secrets, reader, base_url(cfg))
+        executor = build_live_executor(cfg, secrets, reader, base_url(cfg), store)
     engine = Engine(cfg, store, reader, executor, alerts, lambda: int(time.time() * 1000))
     return engine, store, alerts
 
@@ -88,9 +89,11 @@ async def run(cfg: Config, once: bool) -> None:
 
     async def poller() -> None:
         while not stop.is_set():
+            started = loop.time()
             await pass_("poll")
             try:
-                await asyncio.wait_for(stop.wait(), timeout=cfg.risk.poll_seconds)
+                await asyncio.wait_for(stop.wait(),
+                                       timeout=next_poll_delay(started, loop.time(), cfg.risk.poll_seconds))
             except asyncio.TimeoutError:
                 pass
 
@@ -125,6 +128,11 @@ async def run(cfg: Config, once: bool) -> None:
     await asyncio.gather(*tasks, return_exceptions=True)
     await asyncio.to_thread(watcher.stop)
     alerts.send("copybot stopped")
+
+
+def next_poll_delay(started: float, now: float, interval: float) -> float:
+    """Polls run start-to-start, so slow passes don't stretch the gap past max_lag_seconds."""
+    return max(0.0, interval - (now - started))
 
 
 def seconds_until_next_report(now: datetime) -> float:

@@ -70,6 +70,15 @@ class Store:
             )
             self._db.commit()
 
+    def claim_mode(self, mode: str) -> None:
+        """Bind this database to one mode. Paper/tracker targets must never be replayed into a live account."""
+        cur = self.meta_get("mode")
+        if cur is None:
+            self.meta_set("mode", mode)
+        elif cur != mode:
+            raise ValueError(f"database was written in {cur} mode; use a fresh db_path for {mode} mode "
+                             "(the bot re-baselines and copies only new moves from there)")
+
     # --- meta -------------------------------------------------------------
     def meta_get(self, key: str) -> str | None:
         rows = self._query("SELECT value FROM meta WHERE key = ?", (key,))

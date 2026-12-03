@@ -61,7 +61,7 @@ def fill(oid, sz, px, side="B", t=1_000_000, fee=0.01):
     return {"coin": "ETH", "oid": oid, "sz": str(sz), "px": str(px), "side": side, "time": t, "fee": str(fee)}
 
 
-def make(responses, info, clock=None):
+def make(responses, info, clock=None, store=None):
     clock = clock or {"t": 1_000_000}
     ex = FakeExchange(responses)
 
@@ -71,7 +71,8 @@ def make(responses, info, clock=None):
     def sleep(s):
         clock["t"] += int(s * 1000)
 
-    return LiveExecutor(ex, info, FakeReader(), ACCT, maker_timeout_s=20, sleep=sleep, now_ms=now), ex
+    return LiveExecutor(ex, info, FakeReader(), ACCT, maker_timeout_s=20, sleep=sleep, now_ms=now,
+                        store=store), ex
 
 
 def test_alo_filled_no_ioc():
@@ -185,3 +186,56 @@ def test_position_wide_stop_not_adopted():
     assert lx.stops == {}
     lx.sync_stop("ETH", Position("ETH", -0.02, 3000.0, 0.0), 3250.0, ETH)
     assert ex.cancels == []
+
+
+def test_stop_fired_while_down_detected_after_restart():
+    # review C2: stop oids and fill-check time survive a restart
+    from store import Store
+
+    store = Store(":memory:")
+    clock = {"t": 1_000_000}
+    info = FakeInfo()
+    lx, ex = make([ok({"resting": {"oid": 11}})], info, clock, store=store)
+    lx.sync_stop("ETH", Position("ETH", -0.02, 3000.0, 0.0), 3250.0, ETH)
+    assert lx.stopped_coins({"ETH": ETH}) == set()
+    # bot goes down; stop fires at t+5s; bot restarts at t+60s with the stop no longer open
+    info.fills.append(fill(11, 0.02, 3251.0, t=clock["t"] + 5000))
+    clock["t"] += 60_000
+    lx2, _ = make([], info, clock, store=store)
+    assert lx2.stopped_coins({"ETH": ETH}) == {"ETH"}
+
+
+class RaisingInfo(FakeInfo):
+    def query_order_by_oid(self, user, oid):
+        raise TimeoutError("status read timed out")
+
+
+def test_resting_order_always_cancelled_on_error():
+    # review I2: never leave an untracked resting order behind
+    lx, ex = make([ok({"resting": {"oid": 1}})], RaisingInfo())
+    with pytest.raises(TimeoutError):
+        lx.execute(OrderIntent("ETH", 0.02, False, "open"), ETH)
+    assert ex.cancels == [("ETH", 1)]
+
+
+class FilledAtCancelInfo(FakeInfo):
+    """Order stays 'open' through the wait, fills right before the cancel; the fill isn't in user fills yet."""
+
+    def __init__(self):
+        super().__init__(order_statuses=["open"] * 20 + ["filled"])
+
+
+def test_fill_racing_cancel_does_not_double():
+    # review I3: re-check the order after cancelling instead of trusting (possibly lagging) fills
+    lx, ex = make([ok({"resting": {"oid": 1}})], FilledAtCancelInfo())
+    lx.execute(OrderIntent("ETH", 0.02, False, "open"), ETH)
+    assert len(ex.orders) == 1  # no IOC for the remainder
+
+
+def test_close_goes_straight_to_ioc():
+    # review I5: closes skip post-only (no 20s wait, no maker-only rejection path)
+    info = FakeInfo(fills=[fill(9, 0.02, 2999.0, side="A")])
+    lx, ex = make([ok({"filled": {"totalSz": "0.02", "avgPx": "2999", "oid": 9}})], info)
+    f = lx.execute(OrderIntent("ETH", -0.02, True, "close"), ETH)
+    assert [o["type"] for o in ex.orders] == [{"limit": {"tif": "Ioc"}}]
+    assert ex.orders[0]["ro"] is True and f.size == pytest.approx(-0.02)

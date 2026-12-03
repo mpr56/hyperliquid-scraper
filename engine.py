@@ -49,6 +49,7 @@ class Engine:
         self.alerts = alerts
         self.now_ms = now_ms
         self._leverage_set: set[str] = set()
+        self._order_alerts: dict[str, str] = {}
 
     def run_once(self, trigger: str) -> PassResult:
         cfg, risk, store = self.cfg, self.cfg.risk, self.store
@@ -100,7 +101,8 @@ class Engine:
             states[leader.name] = state
 
         if self.executor is None:
-            self._finish(states, now, f_equity)
+            self._save_state(states, now)
+            store.record_equity(now, "follower", f_equity)
             return PassResult(fresh=fresh, events=all_events)
 
         ex = self.executor
@@ -111,6 +113,21 @@ class Engine:
             store.record_risk_event(now, "stop_loss", coin)
             self.alerts.send(f"STOP LOSS hit on {coin}: closed; not re-entering until the leader closes or flips")
             event_coins.add(coin)
+
+        # Targets and locks don't depend on order results: save them now, so a failure below can be retried
+        # safely (no lost stop lock, no stale unwind of a copy that already went out).
+        self._save_state(states, now)
+
+        try:
+            intents, fills, skips, errors, reduce_only = self._reconcile(ex, states, markets, event_coins, now)
+        except Exception as e:
+            self.alerts.send(f"error during order reconciliation ({trigger}): {e!r}; will retry next pass")
+            raise
+        return PassResult(fresh=fresh, events=all_events, intents=intents, fills=fills, skips=skips,
+                          errors=errors, reduce_only=reduce_only)
+
+    def _reconcile(self, ex: Executor, states: dict, markets: dict[str, Market], event_coins: set[str], now: int):
+        cfg, risk, store = self.cfg, self.cfg.risk, self.store
         f_equity = ex.equity()
 
         # 5. kill switches
@@ -160,13 +177,14 @@ class Engine:
                 errors.append(msg)
                 store.record_order(now, cfg.mode, intent.coin, intent.size, None, 0.0, intent.reduce_only,
                                    "error", str(e))
-                self.alerts.send(f"ORDER ERROR {msg}")
+                self._alert_once(intent.coin, f"ORDER ERROR {intent.coin} {intent.reason}: {e}")
                 continue
             if fill is None:
                 store.record_order(now, cfg.mode, intent.coin, intent.size, None, 0.0, intent.reduce_only,
                                    "unfilled", None)
-                self.alerts.send(f"{intent.coin} {intent.size:+g}: not filled, will retry next pass")
+                self._alert_once(intent.coin, f"{intent.coin} {intent.reason}: not filled, retrying each pass")
                 continue
+            self._order_alerts.pop(intent.coin, None)
             fills.append(fill)
             store.record_order(now, cfg.mode, fill.coin, fill.size, fill.px, fill.fee, intent.reduce_only,
                                "filled", None)
@@ -191,12 +209,16 @@ class Engine:
                 store.record_risk_event(now, "stop_error", msg)
                 self.alerts.send(f"STOP ERROR {msg}")
 
-        self._finish(states, now, ex.equity())
-        return PassResult(fresh=fresh, events=all_events, intents=intents, fills=fills, skips=skips,
-                          errors=errors, reduce_only=reduce_only)
+        store.record_equity(now, "follower", ex.equity())
+        return intents, fills, skips, errors, reduce_only
 
-    def _finish(self, states: dict, now: int, f_equity: float) -> None:
+    def _alert_once(self, coin: str, text: str) -> None:
+        """Repeat order problems are alerted once until the message changes or the coin fills."""
+        if self._order_alerts.get(coin) != text:
+            self._order_alerts[coin] = text
+            self.alerts.send(text)
+
+    def _save_state(self, states: dict, now: int) -> None:
         for name, state in states.items():
             self.store.save_copy_state(name, state)
-        self.store.record_equity(now, "follower", f_equity)
         self.store.meta_set("last_ok_ms", str(now))
