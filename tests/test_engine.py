@@ -196,3 +196,17 @@ def test_engine_tracker_mode_no_executor(env):
     assert [e.kind for e in r.events] == ["open"]
     assert r.intents == []
     assert any("ETH" in m and "open" in m for m in env["alerts"].msgs)
+
+
+class StopFailExecutor(FlakyExecutor):
+    def sync_stop(self, coin, position, stop_px, market):
+        raise RuntimeError("stop rejected")
+
+
+def test_engine_stop_sync_failure_does_not_abort_pass(env):
+    env["eng"].executor = StopFailExecutor(env["paper"], None)
+    env["step"]({})
+    r = env["step"]({"ETH": 100})
+    assert env["paper"].positions()["ETH"].szi == pytest.approx(0.005)
+    assert any("stop" in e for e in r.errors)
+    assert env["store"].meta_get("last_ok_ms") == str(env["clock"].t)

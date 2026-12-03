@@ -178,13 +178,18 @@ class Engine:
 
         # 7. stops follow our positions
         after = ex.positions()
-        for coin, pos in after.items():
-            m = markets.get(coin)
-            if m is None:
-                continue
-            ex.sync_stop(coin, pos, stop_price(pos.szi, pos.entry_px, risk.max_leverage, risk.own_stop_loss), m)
-        for coin in set(positions) - set(after):
-            ex.sync_stop(coin, None, None, markets.get(coin))
+        stop_jobs = [(c, p, markets.get(c)) for c, p in after.items() if c in markets]
+        stop_jobs += [(c, None, markets.get(c)) for c in set(positions) - set(after)]
+        for coin, pos, m in stop_jobs:
+            try:
+                px = None if pos is None else stop_price(pos.szi, pos.entry_px, risk.max_leverage,
+                                                         risk.own_stop_loss)
+                ex.sync_stop(coin, pos, px, m)
+            except Exception as e:  # noqa: BLE001 — orders already went out; finish the pass
+                msg = f"{coin} stop update failed: {e}"
+                errors.append(msg)
+                store.record_risk_event(now, "stop_error", msg)
+                self.alerts.send(f"STOP ERROR {msg}")
 
         self._finish(states, now, ex.equity())
         return PassResult(fresh=fresh, events=all_events, intents=intents, fills=fills, skips=skips,
