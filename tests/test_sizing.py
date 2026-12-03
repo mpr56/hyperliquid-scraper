@@ -58,3 +58,8 @@ def test_rounds_to_zero_skip(risk, markets):
     intents, skips = plan_orders({"BTC": 0.000004}, {}, markets, risk)
     assert intents == []
     assert skips and skips[0].reason in ("below_min", "rounds_to_zero")
+
+
+def test_round_size_ignores_float_noise():
+    assert round_size(5e-05 * (-149.2 - -69.2), 5) == -0.004
+    assert round_size(0.1 + 0.2, 1) == 0.3

@@ -26,8 +26,10 @@ class Skip:
 
 
 def round_size(sz: float, sz_decimals: int) -> float:
+    # strip float noise (e.g. -0.0039999999999999 from -149.2 - -69.2) before truncating toward zero
     q = Decimal(1).scaleb(-sz_decimals)
-    return float(Decimal(repr(sz)).quantize(q, rounding=ROUND_DOWN))
+    clean = Decimal(f"{sz:.12g}")
+    return float(clean.quantize(q, rounding=ROUND_DOWN))
 
 
 def round_price(px: float, sz_decimals: int) -> float:
