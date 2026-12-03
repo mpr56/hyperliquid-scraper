@@ -1,0 +1,30 @@
+from dataclasses import replace
+
+import pytest
+
+from config import load_config
+from state import Market
+
+
+@pytest.fixture
+def risk():
+    return load_config("config.yaml").risk
+
+
+@pytest.fixture
+def cfg():
+    return load_config("config.yaml")
+
+
+@pytest.fixture
+def markets():
+    return {
+        "BTC": Market("BTC", 5, 50000.0, 2e9, 40),
+        "ETH": Market("ETH", 4, 3000.0, 1e9, 25),
+        "HYPE": Market("HYPE", 2, 30.0, 5e8, 10),
+        "TINY": Market("TINY", 0, 0.01, 1e6, 3),
+    }
+
+
+def with_risk(risk, **kw):
+    return replace(risk, **kw)
