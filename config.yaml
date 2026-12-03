@@ -1,0 +1,28 @@
+# tracker = log + alerts only (no keys) | paper = simulated fills | live = real orders via agent wallet
+mode: paper
+network: mainnet          # mainnet | testnet
+paper_start_equity: 200
+db_path: copybot.db
+kill_file: KILL           # `touch KILL` -> reduce-only
+
+leaders:
+  - name: navier
+    address: "0xd9012a0c82242b04ee09e45e98b24903f982d975"
+    allocation: 1.0       # share of your equity given to this leader
+
+risk:
+  scale: 1.0
+  max_leverage: 3                 # cross
+  max_total_exposure: 1.5         # x equity
+  max_position_share: null        # per-coin cap as share of equity; null = off
+  min_order_usd: 10
+  drift_threshold: 0.15
+  own_stop_loss: 0.25             # of entry margin
+  daily_loss_kill: 0.10           # of equity, UTC day
+  min_open_interest_usd: 50000000
+  coin_blocklist: []
+  coin_allowlist: []              # empty = all
+  maker_timeout_s: 20
+  max_lag_seconds: 120
+  poll_seconds: 60
+  kill_switch: false

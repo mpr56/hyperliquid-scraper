@@ -1,0 +1,58 @@
+import pytest
+import yaml
+
+from config import load_config, load_secrets, require_live_secrets
+
+NAVIER = "0xd9012a0c82242b04ee09e45e98b24903f982d975"
+
+
+def _write(tmp_path, **overrides):
+    with open("config.yaml") as f:
+        data = yaml.safe_load(f)
+    data.update(overrides)
+    p = tmp_path / "c.yaml"
+    p.write_text(yaml.safe_dump(data))
+    return str(p)
+
+
+def test_load_repo_config_defaults():
+    cfg = load_config("config.yaml")
+    assert cfg.mode == "paper"
+    assert cfg.network == "mainnet"
+    assert cfg.risk.max_leverage == 3
+    assert cfg.risk.max_position_share is None
+    assert cfg.risk.min_order_usd == 10
+    assert cfg.risk.max_lag_seconds == 120
+    assert cfg.paper_start_equity == 200
+    assert cfg.leaders[0].address == NAVIER
+    assert cfg.leaders[0].allocation == 1.0
+
+
+def test_bad_mode_rejected(tmp_path):
+    with pytest.raises(ValueError):
+        load_config(_write(tmp_path, mode="yolo"))
+
+
+def test_bad_address_rejected(tmp_path):
+    leaders = [{"name": "x", "address": "0x123", "allocation": 1.0}]
+    with pytest.raises(ValueError):
+        load_config(_write(tmp_path, leaders=leaders))
+
+
+def test_allocations_over_one_rejected(tmp_path):
+    leaders = [
+        {"name": "a", "address": NAVIER, "allocation": 0.7},
+        {"name": "b", "address": "0x" + "1" * 40, "allocation": 0.5},
+    ]
+    with pytest.raises(ValueError):
+        load_config(_write(tmp_path, leaders=leaders))
+
+
+def test_secrets_from_env():
+    s = load_secrets({"HL_AGENT_KEY": "0xabc"})
+    assert s.agent_key == "0xabc"
+    assert s.account_address is None
+    assert s.telegram_token is None
+    assert s.telegram_chat_id is None
+    with pytest.raises(ValueError):
+        require_live_secrets(s)

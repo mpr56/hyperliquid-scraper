@@ -1,0 +1,9 @@
+[project]
+name = "hl-copybot"
+version = "0.1.0"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+markers = ["testnet: needs Hyperliquid testnet credentials (HL_TESTNET_AGENT_KEY, HL_TESTNET_ACCOUNT)"]
