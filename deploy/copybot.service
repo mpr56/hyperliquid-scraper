@@ -1,0 +1,16 @@
+[Unit]
+Description=Hyperliquid copy bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=copybot
+WorkingDirectory=/opt/hl-copybot
+EnvironmentFile=/opt/hl-copybot/.env
+ExecStart=/opt/hl-copybot/.venv/bin/python main.py --config config.yaml
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

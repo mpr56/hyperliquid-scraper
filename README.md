@@ -1,0 +1,113 @@
+# hl-copybot
+
+Copies **Navier's** Hyperliquid position changes onto your own account, scaled to your equity. It only copies moves
+he makes **after the bot starts**. Positions he already held are ignored, because you can't know whether he's near
+his exit on them.
+
+Design: [docs/superpowers/specs/2026-12-03-hl-copybot-design.md](docs/superpowers/specs/2026-12-03-hl-copybot-design.md)
+
+## How it copies
+
+| Navier does | You do |
+|---|---|
+| opens or adds | add the same share of your equity (e.g. adds 5% of his account -> you add 5% of yours) |
+| trims X% | trim X% of your copy (trims of positions you never copied do nothing) |
+| closes | close |
+| flips | close, then open the new side |
+
+The bot checks on every Navier fill (WebSocket) and every 60s. Each check compares what you *should* hold with what you
+*do* hold and trades only the difference, so missed events and restarts can't double you up.
+
+If the bot was down more than `max_lag_seconds` (120s), it **won't chase** opens/adds that happened meanwhile, but it
+still follows trims and closes.
+
+## Setup
+
+```bash
+python3.12 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+cp .env.example .env        # fill in what your mode needs (below)
+.venv/bin/pytest            # 90+ tests, all should pass
+```
+
+**Telegram alerts (optional but recommended):** message @BotFather -> `/newbot` -> copy the token into
+`TELEGRAM_BOT_TOKEN`. Send your new bot any message, then open
+`https://api.telegram.org/bot<TOKEN>/getUpdates` and copy `message.chat.id` into `TELEGRAM_CHAT_ID`.
+Without these, alerts only go to the log.
+
+## Modes: run them in this order
+
+`mode` in `config.yaml`:
+
+1. **`tracker`**: logs every Navier fill and position change and sends alerts. Needs no keys.
+   `python main.py --config config.tracker.yaml`
+2. **`paper`** (default) — simulated fills at mid price with the taker fee charged, starting from
+   `paper_start_equity` ($200). Run it 1–2 weeks. Each morning (00:05 UTC) the daily report compares your paper PnL
+   with Navier's change and lists skipped trades. `python main.py`
+3. **`live`** — real orders. Only after paper looks right:
+   1. Fund the account with $200–$500 USDC.
+   2. On app.hyperliquid.xyz -> **API** -> create an API (agent) wallet and approve it from your main wallet.
+      An agent wallet **can trade but cannot withdraw**.
+   3. Put the agent's private key in `HL_AGENT_KEY` and your **main** wallet address in `HL_ACCOUNT_ADDRESS`.
+      Never put your main wallet's key anywhere.
+   4. Set `mode: live` and **watch the first few copies by hand**.
+
+`python main.py --once` runs a single pass and exits (handy for checking config).
+
+The first ever pass for a leader records a *baseline* (his current positions) and copies nothing. To re-baseline,
+use a fresh `db_path`.
+
+## Risk settings (`config.yaml` -> `risk`)
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `scale` | 1.0 | 0.5 halves every copy |
+| `max_leverage` | 3 (cross) | set per coin before the first order |
+| `max_total_exposure` | 1.5 | total notional cap, x equity; only scales *increases* |
+| `max_position_share` | null (off) | optional per-coin cap; off so copies match his percentages (BTC ≈ 88% of his equity) |
+| `min_order_usd` | 10 | Hyperliquid minimum; smaller changes are skipped and logged (full closes always go) |
+| `drift_threshold` | 0.15 | don't rebalance unless >15% off target |
+| `own_stop_loss` | 0.25 | exchange-side stop at −25% of entry margin (≈ 8.3% price move at 3x). After it fires the coin stays locked until Navier closes or flips |
+| `daily_loss_kill` | 0.10 | −10% on the UTC day -> reduce-only until tomorrow |
+| `min_open_interest_usd` | 50M | thinner markets: no new exposure |
+| `coin_blocklist` / `coin_allowlist` | empty | |
+| `maker_timeout_s` | 20 | post-only at the touch first, then IOC market for the rest |
+| `max_lag_seconds` | 120 | see "won't chase" above |
+| `kill_switch` | false | true = reduce-only |
+
+**Emergency stop:** `touch KILL` in the bot's directory. The bot goes reduce-only: it still follows Navier's
+trims and closes but never adds. Delete the file to resume. To flatten everything, close positions in the
+Hyperliquid UI and stop the service.
+
+## Daily report
+
+Sent to Telegram at 00:05 UTC. Run by hand with `python report.py [--date YYYY-MM-DD]`. Navier's % change is his
+account value change, so his deposits and withdrawals show up in it.
+
+## Deploy (small Linux VPS)
+
+```bash
+sudo useradd -r -m -d /opt/hl-copybot copybot
+sudo -u copybot git clone <this repo> /opt/hl-copybot   # or rsync it
+cd /opt/hl-copybot && sudo -u copybot python3.12 -m venv .venv && sudo -u copybot .venv/bin/pip install -r requirements.txt
+sudo -u copybot cp .env.example .env && sudo -u copybot chmod 600 .env   # then edit
+sudo cp deploy/copybot.service /etc/systemd/system/ && sudo systemctl enable --now copybot
+journalctl -u copybot -f
+```
+
+## Testnet check of live orders
+
+The live executor has a real-order test on Hyperliquid testnet (opens ~$11 of ETH, places the stop, closes):
+
+```bash
+HL_TESTNET_AGENT_KEY=0x... HL_TESTNET_ACCOUNT=0x... .venv/bin/pytest -m testnet -v
+```
+
+Get testnet USDC at app.hyperliquid-testnet.xyz and create a testnet API wallet there.
+
+## Open questions before funding
+
+- Whether Hyperliquid's access rules allow you to use it from Australia, and how Australia taxes perp gains.
+- Is Navier's few-large-BTC-positions style diversified enough, or should ferall be added first?
+  Adding a leader is a config entry with an `allocation` (allocations must sum to ≤ 1).
+- Copying Navier's TP/SL orders is not implemented. You get his fills plus your own stop.
