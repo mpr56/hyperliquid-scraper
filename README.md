@@ -86,16 +86,41 @@ Hyperliquid UI and stop the service.
 Sent to Telegram at 00:05 UTC. Run by hand with `python report.py [--date YYYY-MM-DD]`. Navier's % change is his
 account value change, so his deposits and withdrawals show up in it.
 
-## Deploy (small Linux VPS)
+## Deploy (always-on server)
+
+Plan: EC2 on free credits while paper trading, Lightsail ($5/mo) once live. Same steps on both.
+
+**1. Create the server** (Ubuntu **24.04 LTS** image):
+- **EC2:** Launch instance -> Ubuntu Server 24.04 -> `t3.micro` or `t4g.micro` (both free-tier eligible) ->
+  create a key pair and download the `.pem` -> network: allow SSH **from My IP** only -> 20 GB disk -> Launch.
+  No other inbound ports are needed; the bot only makes outbound connections.
+- **Lightsail:** Create instance -> Linux -> OS only -> Ubuntu 24.04 -> $5 plan -> download the default SSH key.
+
+**2. Deploy from your laptop** (first install and every update after):
 
 ```bash
-sudo useradd -r -m -d /opt/hl-copybot copybot
-sudo -u copybot git clone <this repo> /opt/hl-copybot   # or rsync it
-cd /opt/hl-copybot && sudo -u copybot python3.12 -m venv .venv && sudo -u copybot .venv/bin/pip install -r requirements.txt
-sudo -u copybot cp .env.example .env && sudo -u copybot chmod 600 .env   # then edit
-sudo cp deploy/copybot.service /etc/systemd/system/ && sudo systemctl enable --now copybot
-journalctl -u copybot -f
+deploy/push.sh ubuntu@<server-public-ip> ~/Downloads/<your-key>.pem
 ```
+
+This copies the code (plus your local `.env` if you have one), installs Python deps, runs the tests on the
+server, and starts the `copybot` systemd service (auto-restarts on crash and reboot). Updates keep the server's
+database, `.env` and `KILL` file.
+
+**3. Check it:**
+
+```bash
+ssh -i <key>.pem ubuntu@<ip>
+sudo journalctl -u copybot -f                       # live log
+sudo -u copybot nano /opt/hl-copybot/.env           # add Telegram / keys, then:
+sudo systemctl restart copybot
+cd /opt/hl-copybot && sudo -u copybot .venv/bin/python report.py   # yesterday's report
+```
+
+Emergency stop on the server: `sudo -u copybot touch /opt/hl-copybot/KILL` (reduce-only) or
+`sudo systemctl stop copybot`.
+
+**Moving EC2 -> Lightsail:** run `push.sh` against the new server, then copy the database across if you want the
+history (`scp` `/opt/hl-copybot/*.db` while both services are stopped), then terminate the EC2 instance.
 
 ## Testnet check of live orders
 
