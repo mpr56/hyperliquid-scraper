@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable, Protocol
 
-from alerts import fmt_event, fmt_fill, fmt_skip
+from alerts import Move, Outcome, fmt_baseline, fmt_fill, fmt_moves
 from config import Config
 from copy_model import CopyEvent, apply_snapshot, compute_k, init_state, lock
 from executor import Executor, Fill
@@ -65,7 +65,7 @@ class Engine:
             else:
                 f_equity = cfg.paper_start_equity
         except Exception as e:
-            self.alerts.send(f"error reading Hyperliquid state ({trigger}): {e!r}")
+            self.alerts.send(f"⚠️ Error reading Hyperliquid ({trigger}): {e!r}")
             raise
 
         # 2. freshness
@@ -73,13 +73,13 @@ class Engine:
         fresh = last_ok is None or now - int(last_ok) < risk.max_lag_seconds * 1000
         if not fresh:
             gap = (now - int(last_ok)) / 1000
-            self.alerts.send(f"bot was out of date for {gap:.0f}s: skipping leader opens/adds since then, "
+            self.alerts.send(f"⏸ Bot was out of date for {gap:.0f}s: not chasing opens/adds made meanwhile, "
                              "still following trims and closes")
 
         # 3. copy model per leader
         states = {}
         all_events: list[CopyEvent] = []
-        event_coins: set[str] = set()
+        moves: dict[str, list[Move]] = {}  # coin -> leader moves to report this pass
         for leader in cfg.leaders:
             snap = snaps[leader.name]
             store.record_leader_snapshot(leader.name, snap)
@@ -87,20 +87,21 @@ class Engine:
             state = store.load_copy_state(leader.name)
             if state is None:
                 state = init_state(snap.sizes())
-                held = ", ".join(f"{c} {s:+g}" for c, s in sorted(snap.sizes().items())) or "none"
-                self.alerts.send(f"[{leader.name}] baseline: ignoring existing positions ({held}); "
-                                 "copying only changes from now on")
+                self.alerts.send(fmt_baseline(leader.name, snap.sizes(), cfg.mode))
             else:
                 k = compute_k(risk.scale, f_equity, leader.allocation, snap.equity)
                 state, events = apply_snapshot(state, snap.sizes(), k, fresh)
                 for ev in events:
                     store.record_event(leader.name, ev, now)
-                    self.alerts.send(fmt_event(leader.name, ev))
-                    event_coins.add(ev.coin)
+                    uncopied = ev.kind in ("trim", "close") and ev.target_before == 0 and ev.target_after == 0
+                    if uncopied and self.executor is not None:
+                        continue  # trim/close of a position we never copied: changes nothing for us, so no message
+                    moves.setdefault(ev.coin, []).append(Move(leader.name, ev, snap.equity))
                 all_events.extend(events)
             states[leader.name] = state
 
         if self.executor is None:
+            self._send_moves(moves, {}, markets, None)
             self._save_state(states, now)
             store.record_equity(now, "follower", f_equity)
             return PassResult(fresh=fresh, events=all_events)
@@ -111,22 +112,34 @@ class Engine:
             for name in states:
                 states[name] = lock(states[name], coin)
             store.record_risk_event(now, "stop_loss", coin)
-            self.alerts.send(f"STOP LOSS hit on {coin}: closed; not re-entering until the leader closes or flips")
-            event_coins.add(coin)
+            self.alerts.send(f"🛑 Stop loss hit on {coin}: closed. Won't re-enter until the leader closes or flips")
 
         # Targets and locks don't depend on order results: save them now, so a failure below can be retried
         # safely (no lost stop lock, no stale unwind of a copy that already went out).
         self._save_state(states, now)
 
         try:
-            intents, fills, skips, errors, reduce_only = self._reconcile(ex, states, markets, event_coins, now)
+            intents, fills, skips, errors, reduce_only, outcomes, balance = self._reconcile(
+                ex, states, markets, set(moves), now)
         except Exception as e:
-            self.alerts.send(f"error during order reconciliation ({trigger}): {e!r}; will retry next pass")
+            failed = {c: Outcome(problem="the order step failed, retrying next pass") for c in moves}
+            self._send_moves(moves, failed, markets, None)
+            self.alerts.send(f"⚠️ Error placing orders ({trigger}): {e!r}. Retrying next pass")
             raise
+        self._send_moves(moves, outcomes, markets, balance)
         return PassResult(fresh=fresh, events=all_events, intents=intents, fills=fills, skips=skips,
                           errors=errors, reduce_only=reduce_only)
 
-    def _reconcile(self, ex: Executor, states: dict, markets: dict[str, Market], event_coins: set[str], now: int):
+    def _send_moves(self, moves: dict[str, list[Move]], outcomes: dict[str, Outcome], markets: dict[str, Market],
+                    balance: float | None) -> None:
+        risk = self.cfg.risk
+        for coin in sorted(moves):
+            m = markets.get(coin)
+            self.alerts.send(fmt_moves(moves[coin], outcomes.get(coin), m.mid if m else None, self.cfg.mode,
+                                       risk.min_order_usd, risk.drift_threshold, balance))
+
+    def _reconcile(self, ex: Executor, states: dict, markets: dict[str, Market], report_coins: set[str], now: int):
+        """report_coins: coins with a leader move this pass; their results go in the returned outcomes."""
         cfg, risk, store = self.cfg, self.cfg.risk, self.store
         f_equity = ex.equity()
 
@@ -141,8 +154,8 @@ class Engine:
         if daily_hit and store.meta_get(f"kill_alerted:{day}") is None:
             store.meta_set(f"kill_alerted:{day}", "1")
             store.record_risk_event(now, "daily_loss_kill", f"{day_start} -> {f_equity}")
-            self.alerts.send(f"DAILY LOSS limit hit: equity ${float(day_start):.2f} -> ${f_equity:.2f}. "
-                             "Reduce-only until next UTC day.")
+            self.alerts.send(f"🛑 Daily loss limit hit: equity ${float(day_start):,.2f} → ${f_equity:,.2f}. "
+                             "Reduce-only until 00:00 UTC.")
         reduce_only = risk.kill_switch or os.path.exists(cfg.kill_file) or daily_hit
 
         # 6. orders
@@ -153,9 +166,11 @@ class Engine:
         positions = ex.positions()
         current = {c: p.szi for c, p in positions.items()}
         desired, notes = desired_sizes(targets, current, markets, f_equity, risk, reduce_only)
+        outcomes = {c: Outcome(before=current.get(c, 0.0)) for c in report_coins}
         for coin, note in notes:
-            if coin in event_coins:
-                self.alerts.send(f"{coin}: {note}")
+            if coin in outcomes:
+                outcomes[coin].notes.append(note)
+        lone_fills: list[Fill] = []  # fills with no leader move this pass (rebalances, retries)
         intents, skips = plan_orders(desired, current, markets, risk)
         fills: list[Fill] = []
         errors: list[str] = []
@@ -177,22 +192,26 @@ class Engine:
                 errors.append(msg)
                 store.record_order(now, cfg.mode, intent.coin, intent.size, None, 0.0, intent.reduce_only,
                                    "error", str(e))
-                self._alert_once(intent.coin, f"ORDER ERROR {intent.coin} {intent.reason}: {e}")
+                self._order_problem(outcomes, intent.coin, f"order failed: {e}")
                 continue
             if fill is None:
                 store.record_order(now, cfg.mode, intent.coin, intent.size, None, 0.0, intent.reduce_only,
                                    "unfilled", None)
-                self._alert_once(intent.coin, f"{intent.coin} {intent.reason}: not filled, retrying each pass")
+                self._order_problem(outcomes, intent.coin, "order not filled yet, retrying each pass")
                 continue
             self._order_alerts.pop(intent.coin, None)
             fills.append(fill)
             store.record_order(now, cfg.mode, fill.coin, fill.size, fill.px, fill.fee, intent.reduce_only,
                                "filled", None)
-            self.alerts.send(fmt_fill(cfg.mode, fill))
+            if fill.coin in outcomes:
+                outcomes[fill.coin].fill = fill
+            else:
+                lone_fills.append(fill)
         for s in skips:
-            if s.reason != "drift" and s.coin in event_coins:
-                store.record_skip(now, s.coin, s.reason, s.delta)
-                self.alerts.send(fmt_skip(s))
+            if s.coin in outcomes:
+                outcomes[s.coin].skip = s
+                if s.reason != "drift":
+                    store.record_skip(now, s.coin, s.reason, s.delta)
 
         # 7. stops follow our positions
         after = ex.positions()
@@ -207,10 +226,21 @@ class Engine:
                 msg = f"{coin} stop update failed: {e}"
                 errors.append(msg)
                 store.record_risk_event(now, "stop_error", msg)
-                self.alerts.send(f"STOP ERROR {msg}")
+                self.alerts.send(f"⚠️ Couldn't update the stop on {coin}: {e}")
 
-        store.record_equity(now, "follower", ex.equity())
-        return intents, fills, skips, errors, reduce_only
+        balance = ex.equity()
+        store.record_equity(now, "follower", balance)
+        for fill in lone_fills:
+            self.alerts.send(fmt_fill(cfg.mode, fill, current.get(fill.coin, 0.0), balance))
+        return intents, fills, skips, errors, reduce_only, outcomes, balance
+
+    def _order_problem(self, outcomes: dict[str, Outcome], coin: str, problem: str) -> None:
+        text = f"⚠️ {coin} {problem}"
+        if coin in outcomes:  # reported inside the move's message; remember it so retries don't repeat it
+            outcomes[coin].problem = problem
+            self._order_alerts[coin] = text
+        else:
+            self._alert_once(coin, text)
 
     def _alert_once(self, coin: str, text: str) -> None:
         """Repeat order problems are alerted once until the message changes or the coin fills."""

@@ -1,14 +1,17 @@
 # tracker = log + alerts only (no keys) | paper = simulated fills | live = real orders via agent wallet
 mode: paper
 network: mainnet          # mainnet | testnet
-paper_start_equity: 200
+paper_start_equity: 1000
 db_path: copybot.db
 kill_file: KILL           # `touch KILL` -> reduce-only
 
 leaders:
   - name: navier
     address: "0xd9012a0c82242b04ee09e45e98b24903f982d975"
-    allocation: 1.0       # share of your equity given to this leader
+    allocation: 0.5       # share of your equity given to this leader
+  - name: ferall
+    address: "0xf83858e57d9f804f5ca1603bce82558119aeac7b"
+    allocation: 0.5
 
 risk:
   scale: 1.0

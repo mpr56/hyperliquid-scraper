@@ -12,7 +12,7 @@ from dotenv import load_dotenv
 from hyperliquid.info import Info
 from hyperliquid.utils import constants
 
-from alerts import Alerts
+from alerts import Alerts, fmt_started
 from config import Config, load_config, load_secrets, require_live_secrets
 from engine import Engine
 from paper import PaperExecutor
@@ -84,8 +84,8 @@ async def run(cfg: Config, once: bool) -> None:
         return w
 
     watcher = await asyncio.to_thread(new_watcher)
-    alerts.send(f"copybot started: mode={cfg.mode}, network={cfg.network}, "
-                f"leaders={', '.join(l.name for l in cfg.leaders)}")
+    alerts.send(fmt_started(cfg.mode, cfg.network, [(l.name, l.allocation) for l in cfg.leaders],
+                            await asyncio.to_thread(start_equity, engine)))
 
     async def poller() -> None:
         while not stop.is_set():
@@ -116,7 +116,7 @@ async def run(cfg: Config, once: bool) -> None:
                 await asyncio.to_thread(watcher.stop)
                 try:
                     watcher = await asyncio.to_thread(new_watcher)
-                    alerts.send("websocket reconnected (the 60s poll covered the gap)")
+                    alerts.send("🔌 Websocket reconnected (the 60s poll covered the gap)")
                 except Exception as e:  # noqa: BLE001
                     log.warning("reconnect failed: %s", e)
 
@@ -127,7 +127,17 @@ async def run(cfg: Config, once: bool) -> None:
         t.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
     await asyncio.to_thread(watcher.stop)
-    alerts.send("copybot stopped")
+    alerts.send("⏹ Copybot stopped")
+
+
+def start_equity(engine: Engine) -> float | None:
+    if engine.executor is None:
+        return None
+    try:
+        return engine.executor.equity()
+    except Exception as e:  # noqa: BLE001 — the start message must not stop the bot
+        log.warning("equity for start message failed: %s", e)
+        return None
 
 
 def next_poll_delay(started: float, now: float, interval: float) -> float:

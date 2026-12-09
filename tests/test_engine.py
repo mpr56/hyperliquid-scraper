@@ -70,7 +70,8 @@ def env(cfg, tmp_path):
 def test_engine_first_pass_baselines(env):
     r = env["step"]({"BTC": -69.2})
     assert r.intents == [] and r.events == []
-    assert any("baseline" in m for m in env["alerts"].msgs)
+    assert env["alerts"].msgs == ["👀 Watching navier: ignoring his 1 current position\nBTC short 69.2\n"
+                                  "Only his moves from now on get copied."]
     assert env["paper"].positions() == {}
 
 
@@ -79,6 +80,24 @@ def test_engine_open_copies_scaled(env):
     r = env["step"]({"BTC": -69.2, "ETH": 100})
     assert [(i.coin, round(i.size, 6)) for i in r.intents] == [("ETH", 0.005)]
     assert env["paper"].positions()["ETH"].szi == pytest.approx(0.005)
+
+
+def test_engine_open_sends_one_combined_message(env):
+    env["step"]({"BTC": -69.2})
+    env["alerts"].msgs.clear()
+    env["step"]({"BTC": -69.2, "ETH": 100})
+    assert env["alerts"].msgs == ["🟢 navier opened ETH long\n"
+                                  "Him: flat → 100 ETH (+$300k, 8% of his account)\n"
+                                  "You: bought 0.005 ETH @ $3,000 = $15.00\n"
+                                  "Paper balance: $199.99"]
+
+
+def test_engine_mutes_trim_of_uncopied_position(env):
+    env["step"]({"BTC": -69.2})
+    env["alerts"].msgs.clear()
+    r = env["step"]({"BTC": -30.0})
+    assert [e.kind for e in r.events] == ["trim"]
+    assert env["alerts"].msgs == []
 
 
 def test_engine_second_pass_same_snapshot_no_orders(env):
@@ -285,4 +304,4 @@ def test_engine_repeat_order_error_alerted_once(env):
     env["step"]({"ETH": 400})
     env["step"]({"ETH": 400})
     env["step"]({"ETH": 400})
-    assert sum("ORDER ERROR" in m for m in env["alerts"].msgs) == 1
+    assert sum("order failed" in m for m in env["alerts"].msgs) == 1

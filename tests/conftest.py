@@ -13,7 +13,10 @@ def risk():
 
 @pytest.fixture
 def cfg():
-    return load_config("config.yaml")
+    # repo risk settings, but one leader at full allocation and a fixed $200 paper balance, so tests don't
+    # change when leaders or the paper balance in config.yaml change
+    c = load_config("config.yaml")
+    return replace(c, leaders=(replace(c.leaders[0], allocation=1.0),), paper_start_equity=200)
 
 
 @pytest.fixture

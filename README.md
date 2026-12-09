@@ -42,7 +42,7 @@ Without these, alerts only go to the log.
 1. **`tracker`**: logs every Navier fill and position change and sends alerts. Needs no keys.
    `python main.py --config config.tracker.yaml`
 2. **`paper`** (default) — simulated fills at mid price with the taker fee charged, starting from
-   `paper_start_equity` ($200). Run it 1–2 weeks. Each morning (00:05 UTC) the daily report compares your paper PnL
+   `paper_start_equity` ($1,000). Run it 1–2 weeks. Each morning (00:05 UTC) the daily report compares your paper PnL
    with Navier's change and lists skipped trades. `python main.py`
 3. **`live`** — real orders. Only after paper looks right:
    1. Fund the account with $200–$500 USDC.

@@ -1,4 +1,4 @@
-from alerts import Alerts, fmt_event, fmt_fill, fmt_skip
+from alerts import Alerts, Move, Outcome, fmt_baseline, fmt_fill, fmt_moves, fmt_started, num, usd_short
 from copy_model import CopyEvent
 from executor import Fill
 from sizing import Skip
@@ -42,11 +42,62 @@ def test_no_token_noop():
     assert calls == []
 
 
-def test_fmt_event_mentions_coin_and_kind():
-    text = fmt_event("navier", CopyEvent("BTC", "add", -69.2, -79.2, 0, -0.0005))
-    assert "BTC" in text and "add" in text and "navier" in text
+def test_num_formats():
+    assert [num(x) for x in (2.00635, 41.751, 117602, 2102399, 8, 0.00209, 1000)] == \
+        ["2.006", "41.75", "117,602", "2.10M", "8", "0.00209", "1,000"]
 
 
-def test_fmt_fill_and_skip():
-    assert "BTC" in fmt_fill("paper", Fill("BTC", -0.003, 53000, 0.07, 1, None))
-    assert "below_min" in fmt_skip(Skip("HYPE", "below_min", -0.1))
+def test_usd_short():
+    assert [usd_short(x) for x in (6591.08, 48273, 575_000, 2_400_000, 950.4)] == \
+        ["$6.6k", "$48k", "$575k", "$2.4M", "$950"]
+
+
+def _move(kind, prev, now, before=0.0, after=0.0, leader="ferall", equity=240_000):
+    return Move(leader, CopyEvent("BTC", kind, prev, now, before, after), equity)
+
+
+def test_copied_add_is_one_readable_message():
+    o = Outcome(before=0.0, fill=Fill("BTC", 0.00209, 48273.0, 0.045, 1, None))
+    text = fmt_moves([_move("add", 2.00635, 3.0)], o, 48273.0, "paper", balance=1000.43)
+    assert text == ("🟢 ferall added to BTC long\n"
+                    "Him: 2.006 → 3 BTC (+$48k, 20% of his account)\n"
+                    "You: bought 0.00209 BTC @ $48,273 = $100.89\n"
+                    "Paper balance: $1,000.43")
+
+
+def test_close_buys_back_short_and_is_red():
+    o = Outcome(before=-0.21, fill=Fill("BTC", 0.21, 3012.0, 0.3, 1, None))
+    text = fmt_moves([_move("close", -12.5, 0.0, -0.21, 0.0, leader="navier")], o, 3012.0, "live", balance=1014.1)
+    assert text.splitlines() == ["🔴 navier closed BTC short", "Him: 12.5 BTC → flat",
+                                 "You: bought back 0.21 BTC @ $3,012 = $632.52", "Balance: $1,014.10"]
+
+
+def test_thin_market_skip_is_grey_not_copied():
+    o = Outcome(notes=["market too thin ($19M open interest, minimum $50M)"])
+    text = fmt_moves([_move("add", 2102399, 3e6)], o, 0.0097, "paper")
+    assert text.splitlines()[0] == "⚪ ferall added to BTC long (not copied)"
+    assert text.splitlines()[-1] == "You: skipped, market too thin ($19M open interest, minimum $50M)"
+
+
+def test_below_min_and_trim_wording():
+    o = Outcome(skip=Skip("BTC", "below_min", 0.0001))
+    text = fmt_moves([_move("trim", 3.0, 2.4, 0.001, 0.0008)], o, 48000.0, "paper")
+    assert text.splitlines() == ["⚪ ferall trimmed BTC long by 20% (not copied)", "Him: 3 → 2.4 BTC",
+                                 "You: skipped, the order would be $4.80 (minimum $10)"]
+
+
+def test_tracker_mode_has_no_you_line():
+    text = fmt_moves([_move("open", 0.0, -5.0)], None, 50000.0, "tracker")
+    assert text.splitlines() == ["🟢 ferall opened BTC short", "Him: flat → 5 BTC (+$250k, 104% of his account)"]
+
+
+def test_lone_fill_and_start_and_baseline():
+    assert fmt_fill("paper", Fill("ETH", -0.01, 3000.0, 0.01, 1, None), 0.05, 990.0) == \
+        "🔁 ETH rebalanced: sold 0.01 ETH @ $3,000 = $30.00\nPaper balance: $990.00"
+    assert fmt_started("paper", "mainnet", [("navier", 0.5), ("ferall", 0.5)], 1000.0) == \
+        "▶️ Copybot started (paper, $1,000.00)\nFollowing: navier 50%, ferall 50%"
+    assert fmt_baseline("ferall", {"BTC": 2.00635, "HYPE": -1000, "ZEC": 8, "XMR": -41.751}, "paper") == (
+        "👀 Watching ferall: ignoring his 4 current positions\n"
+        "BTC long 2.006 · HYPE short 1,000 · XMR short 41.75\n"
+        "ZEC long 8\n"
+        "Only his moves from now on get copied.")

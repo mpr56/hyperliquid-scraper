@@ -24,7 +24,8 @@ rsync -az --delete -e "ssh ${SSH_OPTS[*]}" \
   "$ROOT"/ "$HOST":hl-copybot-src/
 if [ -f "$ROOT/.env" ]; then
   echo "==> copying .env (secrets)"
-  rsync -az --chmod=F600 -e "ssh ${SSH_OPTS[*]}" "$ROOT/.env" "$HOST":hl-copybot-src/.env
+  # umask makes the file 600 from creation; macOS's openrsync has no --chmod
+  ssh "${SSH_OPTS[@]}" "$HOST" 'umask 077 && cat > "$HOME/hl-copybot-src/.env"' < "$ROOT/.env"
 fi
 
 echo "==> installing"

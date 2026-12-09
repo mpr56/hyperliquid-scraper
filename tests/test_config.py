@@ -23,9 +23,11 @@ def test_load_repo_config_defaults():
     assert cfg.risk.max_position_share is None
     assert cfg.risk.min_order_usd == 10
     assert cfg.risk.max_lag_seconds == 120
-    assert cfg.paper_start_equity == 200
-    assert cfg.leaders[0].address == NAVIER
-    assert cfg.leaders[0].allocation == 1.0
+    assert cfg.paper_start_equity == 1000
+    assert [(l.name, l.address, l.allocation) for l in cfg.leaders] == [
+        ("navier", NAVIER, 0.5),
+        ("ferall", "0xf83858e57d9f804f5ca1603bce82558119aeac7b", 0.5),
+    ]
 
 
 def test_bad_mode_rejected(tmp_path):

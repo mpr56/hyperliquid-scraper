@@ -35,13 +35,14 @@ def desired_sizes(
         if m is None:
             reason = "no market data"
         elif coin in risk.coin_blocklist:
-            reason = "blocklisted"
+            reason = "it's on your coin blocklist"
         elif risk.coin_allowlist and coin not in risk.coin_allowlist:
-            reason = "not in allowlist"
+            reason = "it isn't on your coin allowlist"
         elif m.open_interest_usd < risk.min_open_interest_usd:
-            reason = f"open interest ${m.open_interest_usd / 1e6:.1f}M below minimum"
+            reason = (f"market too thin (${m.open_interest_usd / 1e6:.0f}M open interest, "
+                      f"minimum ${risk.min_open_interest_usd / 1e6:.0f}M)")
         elif reduce_only_mode:
-            reason = "reduce-only mode"
+            reason = "reduce-only mode is on (KILL file, kill switch or daily loss limit)"
         d = t
         if reason is not None:
             d = restrict_to_reduce(t, c)
@@ -51,7 +52,7 @@ def desired_sizes(
             cap_sz = risk.max_position_share * equity / m.mid
             if abs(d) > cap_sz:
                 d = _sign(d) * cap_sz
-                notes.append((coin, f"capped at {risk.max_position_share:.0%} of equity"))
+                notes.append((coin, f"capped at {risk.max_position_share:.0%} of your equity per coin"))
         desired[coin] = d
 
     # total exposure cap: scale only the increase part of each coin by one factor f
@@ -83,7 +84,7 @@ def desired_sizes(
                 desired[coin] = f * d
             else:
                 desired[coin] = c + f * (d - c)
-            notes.append((coin, f"scaled to {f:.0%} of increase by {risk.max_total_exposure}x total exposure cap"))
+            notes.append((coin, f"cut to {f:.0%} of the increase by your {risk.max_total_exposure:g}x total exposure cap"))
     return desired, notes
 
 
