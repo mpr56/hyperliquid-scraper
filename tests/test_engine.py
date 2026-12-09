@@ -2,7 +2,7 @@ from dataclasses import replace
 
 import pytest
 
-from engine import Engine
+from engine import Engine, ReadError
 from paper import PaperExecutor
 from state import AccountSnapshot, Market, Position
 from store import Store
@@ -174,10 +174,11 @@ def test_engine_reader_failure_saves_nothing(env):
     env["step"]({"BTC": -69.2})
     before = env["store"].meta_get("last_ok_ms")
     env["reader"].fail = True
-    with pytest.raises(ConnectionError):
+    env["alerts"].msgs.clear()
+    with pytest.raises(ReadError, match="ConnectionError: api down"):
         env["step"]({"BTC": -69.2, "ETH": 100})
     assert env["store"].meta_get("last_ok_ms") == before
-    assert any("error" in m.lower() for m in env["alerts"].msgs)
+    assert env["alerts"].msgs == []  # main.py alerts only if reads keep failing
     env["reader"].fail = False
     # recovery within max_lag of the last good pass (a fill event 30s after the failed poll) is still fresh
     r = env["step"]({"BTC": -69.2, "ETH": 100}, seconds=30, trigger="fill")

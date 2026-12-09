@@ -15,6 +15,19 @@ def _write(tmp_path, **overrides):
     return str(p)
 
 
+def test_settle_window_must_fit_inside_max_lag(tmp_path):
+    import yaml
+
+    with open("config.yaml") as f:
+        d = yaml.safe_load(f)
+    assert load_config("config.yaml").risk.fill_settle_max_seconds == 45
+    d["risk"]["fill_settle_max_seconds"] = 60  # 60 + a 60s poll gap could reach max_lag (120s)
+    p = tmp_path / "c.yaml"
+    p.write_text(yaml.safe_dump(d))
+    with pytest.raises(ValueError, match="fill_settle"):
+        load_config(str(p))
+
+
 def test_load_repo_config_defaults():
     cfg = load_config("config.yaml")
     assert cfg.mode == "paper"

@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable, Protocol
 
-from alerts import Move, Outcome, fmt_baseline, fmt_fill, fmt_moves
+from alerts import Move, Outcome, fmt_baseline, fmt_fill, fmt_moves, short_error
 from config import Config
 from copy_model import CopyEvent, apply_snapshot, compute_k, init_state, lock
 from executor import Executor, Fill
@@ -17,6 +17,10 @@ from state import AccountSnapshot, Market
 from store import Store
 
 log = logging.getLogger("copybot.engine")
+
+
+class ReadError(Exception):
+    """Reading Hyperliquid failed; nothing was saved or traded. The caller retries and decides when to alert."""
 
 
 class StateReaderLike(Protocol):
@@ -65,8 +69,7 @@ class Engine:
             else:
                 f_equity = cfg.paper_start_equity
         except Exception as e:
-            self.alerts.send(f"⚠️ Error reading Hyperliquid ({trigger}): {e!r}")
-            raise
+            raise ReadError(short_error(e)) from e
 
         # 2. freshness
         last_ok = store.meta_get("last_ok_ms")
@@ -124,7 +127,7 @@ class Engine:
         except Exception as e:
             failed = {c: Outcome(problem="the order step failed, retrying next pass") for c in moves}
             self._send_moves(moves, failed, markets, None)
-            self.alerts.send(f"⚠️ Error placing orders ({trigger}): {e!r}. Retrying next pass")
+            self.alerts.send(f"⚠️ Error placing orders ({trigger}): {short_error(e)}. Retrying next pass")
             raise
         self._send_moves(moves, outcomes, markets, balance)
         return PassResult(fresh=fresh, events=all_events, intents=intents, fills=fills, skips=skips,

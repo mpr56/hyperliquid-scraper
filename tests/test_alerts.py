@@ -1,4 +1,6 @@
-from alerts import Alerts, Move, Outcome, fmt_baseline, fmt_fill, fmt_moves, fmt_started, num, usd_short
+from alerts import (Alerts, Move, Outcome, fmt_baseline, fmt_fill, fmt_moves, fmt_started, num, short_error, usd,
+                    usd_short)
+from hyperliquid.utils.error import ClientError, ServerError
 from copy_model import CopyEvent
 from executor import Fill
 from sizing import Skip
@@ -29,11 +31,29 @@ def test_send_truncates_long_text():
     assert len(calls[0]["text"]) <= 4000
 
 
-def test_send_swallows_errors():
-    def post(*a, **k):
-        raise ConnectionError("down")
+def test_send_swallows_errors_retries_once_and_hides_token(caplog):
+    calls, sleeps = [], []
 
-    Alerts("TOKEN", "42", post=post).send("hello")  # must not raise
+    def post(url, **k):
+        calls.append(url)
+        raise ConnectionError(f"Max retries exceeded with url: {url}")
+
+    Alerts("SECRET123", "42", post=post, sleep=sleeps.append).send("hello")  # must not raise
+    assert len(calls) == 2 and sleeps == [2]
+    assert "SECRET123" not in caplog.text and "<token>" in caplog.text
+
+
+def test_send_retry_succeeds():
+    calls = []
+
+    def post(url, **k):
+        calls.append(1)
+        if len(calls) == 1:
+            raise ConnectionError("blip")
+        return FakeResp()
+
+    Alerts("T", "1", post=post, sleep=lambda s: None).send("hello")
+    assert len(calls) == 2
 
 
 def test_no_token_noop():
@@ -50,6 +70,29 @@ def test_num_formats():
 def test_usd_short():
     assert [usd_short(x) for x in (6591.08, 48273, 575_000, 2_400_000, 950.4)] == \
         ["$6.6k", "$48k", "$575k", "$2.4M", "$950"]
+
+
+def test_money_never_shows_1000k():
+    # rounding up to the next unit must switch the unit: "$1.0M", not "$1000k"
+    assert [usd_short(x) for x in (999_600, 1_000_400, 9_960, 9_940, 999.6)] == \
+        ["$1.0M", "$1.0M", "$10k", "$9.9k", "$1.0k"]
+    assert [usd(x) for x in (999_600, 9_999.996, 9_999.99)] == ["$1.0M", "$10k", "$9,999.99"]
+    assert num(999_999.6) == "1.00M"
+
+
+def test_short_error_drops_html():
+    page = "<html>\r\n<head><title>502 Bad Gateway</title></head>\r\n<body><h1>502 Bad Gateway</h1></body></html>"
+    assert short_error(ServerError(502, page)) == "HTTP 502 Bad Gateway"
+    assert short_error(ClientError(429, None, "rate limited", {})) == "HTTP 429 rate limited"
+    assert short_error(ConnectionError("Max retries\n exceeded")) == "ConnectionError: Max retries exceeded"
+
+
+def test_drift_skip_explains_combined_position():
+    # BTC: we hold 0.0111 short (mostly Navier's copy); ferall's add moves the combined target to 0.0122
+    o = Outcome(before=-0.01115, skip=Skip("BTC", "drift", -0.00105))
+    text = fmt_moves([_move("add", -1.0, -1.5)], o, 50000.0, "paper")
+    assert text.splitlines()[-1] == \
+        "You: no trade, your overall BTC position only needs a 9% change (trades start at 15%)"
 
 
 def _move(kind, prev, now, before=0.0, after=0.0, leader="ferall", equity=240_000):

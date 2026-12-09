@@ -23,7 +23,10 @@ class LeaderWatcher:
         self.info: Info | None = None
 
     def start(self) -> None:
-        self.info = Info(self.base_url, skip_ws=False)
+        # Empty metas: the SDK otherwise makes REST calls *after* starting the socket thread, and if one fails
+        # (e.g. a 502) the constructor raises with a live socket we can no longer stop. We only subscribe here.
+        self.info = Info(self.base_url, skip_ws=False, meta={"universe": []},
+                         spot_meta={"tokens": [], "universe": []})
         for leader in self.leaders:
             self.info.subscribe({"type": "userFills", "user": leader.address},
                                 lambda msg, name=leader.name: self.handle_message(name, msg))

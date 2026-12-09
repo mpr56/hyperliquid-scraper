@@ -15,7 +15,12 @@ Design: [docs/superpowers/specs/2026-12-03-hl-copybot-design.md](docs/superpower
 | closes | close |
 | flips | close, then open the new side |
 
-The bot checks on every Navier fill (WebSocket) and every 60s. Each check compares what you *should* hold with what you
+The bot checks on every leader fill (WebSocket) and every 60s. Leaders often fill one order in several pieces
+over a few seconds, so after a fill the bot waits until the leader has been quiet for `fill_settle_seconds` (15s,
+at most `fill_settle_max_seconds`, 45s) and places one order for the total. Hyperliquid fees are a percentage of
+trade size, so this doesn't change fees; it means fewer orders, fewer under-$10 skips and one Telegram message
+per move. Hyperliquid closes websockets every few hours; the bot reconnects silently and only messages you if the
+feed stays down for 5 minutes or the API stays unreachable. Each check compares what you *should* hold with what you
 *do* hold and trades only the difference, so missed events and restarts can't double you up.
 
 If the bot was down more than `max_lag_seconds` (120s), it **won't chase** opens/adds that happened meanwhile, but it

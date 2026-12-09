@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import logging
+import re
+import time
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -16,10 +18,12 @@ _MAX = 4000
 
 
 class Alerts:
-    def __init__(self, token: str | None, chat_id: str | None, post: Callable = requests.post) -> None:
+    def __init__(self, token: str | None, chat_id: str | None, post: Callable = requests.post,
+                 sleep: Callable[[float], None] = time.sleep) -> None:
         self.token = token
         self.chat_id = chat_id
         self.post = post
+        self.sleep = sleep
 
     def send(self, text: str) -> None:
         log.info("alert: %s", text)
@@ -27,16 +31,34 @@ class Alerts:
             return
         if len(text) > _MAX:
             text = text[: _MAX - 3] + "..."
-        try:
-            r = self.post(
-                f"https://api.telegram.org/bot{self.token}/sendMessage",
-                json={"chat_id": self.chat_id, "text": text, "disable_web_page_preview": True},
-                timeout=5,
-            )
-            if getattr(r, "status_code", 200) != 200:
-                log.warning("telegram returned %s: %s", r.status_code, getattr(r, "text", ""))
-        except Exception as e:  # noqa: BLE001 — alerts must never break trading
-            log.warning("telegram send failed: %s", e)
+        for attempt in (1, 2):
+            try:
+                r = self.post(
+                    f"https://api.telegram.org/bot{self.token}/sendMessage",
+                    json={"chat_id": self.chat_id, "text": text, "disable_web_page_preview": True},
+                    timeout=5,
+                )
+                if getattr(r, "status_code", 200) != 200:
+                    log.warning("telegram returned %s: %s", r.status_code, getattr(r, "text", ""))
+                return
+            except Exception as e:  # noqa: BLE001 — alerts must never break trading
+                # the request URL contains the bot token: keep it out of the logs
+                log.warning("telegram send failed (attempt %d): %s", attempt, str(e).replace(self.token, "<token>"))
+                if attempt == 1:
+                    self.sleep(2)
+
+
+def short_error(e: BaseException) -> str:
+    """'HTTP 502 Bad Gateway' instead of a whole nginx error page."""
+    status = getattr(e, "status_code", None)
+    if status is not None:
+        detail = getattr(e, "error_message", None) or getattr(e, "message", None) or ""
+        title = re.search(r"<title>(.*?)</title>", str(detail), re.I | re.S)
+        detail = title.group(1) if title else re.sub(r"<[^>]+>|\s+", " ", str(detail)).strip()
+        detail = detail.removeprefix(str(status)).strip()
+        return f"HTTP {status} {detail[:120]}".strip()
+    text = re.sub(r"\s+", " ", str(e)).strip()
+    return f"{type(e).__name__}: {text[:150]}" if text else type(e).__name__
 
 
 # --- message formatting ---------------------------------------------------------------------------
@@ -68,7 +90,7 @@ def side(sz: float) -> str:
 def num(x: float) -> str:
     """Coin amounts: 2.006, 41.75, 117,602, 2.10M."""
     a = abs(x)
-    if a >= 1e6:
+    if a >= 999_995:
         return f"{x / 1e6:.2f}M"
     if a >= 1000:
         return f"{x:,.0f}"
@@ -85,9 +107,9 @@ def price(p: float) -> str:
 
 def usd(x: float) -> str:
     a = abs(x)
-    if a >= 1e6:
+    if a >= 999_500:
         return f"${a / 1e6:.1f}M"
-    if a >= 1e4:
+    if a >= 9_999.995:
         return f"${a / 1e3:.0f}k"
     return f"${a:,.2f}"
 
@@ -95,11 +117,11 @@ def usd(x: float) -> str:
 def usd_short(x: float) -> str:
     """Leader-side amounts, where cents are noise: $48k, $6.6k, $950."""
     a = abs(x)
-    if a >= 1e6:
+    if a >= 999_500:
         return f"${a / 1e6:.1f}M"
-    if a >= 1e4:
+    if a >= 9_950:
         return f"${a / 1e3:.0f}k"
-    if a >= 1000:
+    if a >= 999.5:
         return f"${a / 1e3:.1f}k"
     return f"${a:,.0f}"
 
@@ -165,7 +187,10 @@ def _you(o: Outcome | None, kind: str, coin: str, mid: float | None, min_order_u
             return f"You: skipped, the order {amount} (minimum ${min_order_usd:g})"
         if s.reason == "rounds_to_zero":
             return "You: skipped, the order is too small to place"
-        return f"You: no trade, your copy is already within {drift:.0%} of target"
+        target = o.before + s.delta
+        change = abs(s.delta) / abs(target) if target else 0.0
+        return (f"You: no trade, your overall {coin} position only needs a {pct(change)} change "
+                f"(trades start at {drift:.0%})")
     return "You: no trade needed"
 
 

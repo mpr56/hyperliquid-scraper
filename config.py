@@ -35,6 +35,8 @@ class RiskConfig:
     max_lag_seconds: int
     poll_seconds: int
     kill_switch: bool
+    fill_settle_seconds: float = 15.0      # after a leader fill, wait until he's been quiet this long...
+    fill_settle_max_seconds: float = 45.0  # ...but no longer than this, then trade the total once
 
 
 @dataclass(frozen=True)
@@ -74,6 +76,8 @@ def _risk(r: dict) -> RiskConfig:
         max_lag_seconds=int(r["max_lag_seconds"]),
         poll_seconds=int(r["poll_seconds"]),
         kill_switch=bool(r.get("kill_switch", False)),
+        fill_settle_seconds=float(r.get("fill_settle_seconds", 15)),
+        fill_settle_max_seconds=float(r.get("fill_settle_max_seconds", 45)),
     )
 
 
@@ -99,11 +103,15 @@ def load_config(path: str) -> Config:
         raise ValueError("at least one leader is required")
     if sum(l.allocation for l in leaders) > 1 + 1e-9:
         raise ValueError("leader allocations sum to more than 1")
+    risk = _risk(d["risk"])
+    # polls pause while fills settle; a settle longer than this could push a pass past max_lag (-> "stale")
+    if not 0 <= risk.fill_settle_seconds <= risk.fill_settle_max_seconds < risk.max_lag_seconds - risk.poll_seconds:
+        raise ValueError("need 0 <= fill_settle_seconds <= fill_settle_max_seconds < max_lag_seconds - poll_seconds")
     return Config(
         mode=mode,
         network=network,
         leaders=tuple(leaders),
-        risk=_risk(d["risk"]),
+        risk=risk,
         paper_start_equity=float(d.get("paper_start_equity", 200)),
         db_path=str(d.get("db_path", "copybot.db")),
         kill_file=str(d.get("kill_file", "KILL")),

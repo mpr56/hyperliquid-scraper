@@ -12,9 +12,9 @@ from dotenv import load_dotenv
 from hyperliquid.info import Info
 from hyperliquid.utils import constants
 
-from alerts import Alerts, fmt_started
+from alerts import Alerts, fmt_started, short_error
 from config import Config, load_config, load_secrets, require_live_secrets
-from engine import Engine
+from engine import Engine, ReadError
 from paper import PaperExecutor
 from report import build_report
 from state import StateReader
@@ -50,15 +50,26 @@ def build(cfg: Config):
 async def run(cfg: Config, once: bool) -> None:
     engine, store, alerts = build(cfg)
     lock = asyncio.Lock()
+    # one failed read is usually a blip (e.g. a 502): retry fast, and only alert if it keeps failing
+    api_down = Outage(alerts.send, after_fails=3)
 
-    async def pass_(trigger: str) -> None:
+    async def pass_(trigger: str) -> bool:
+        """Run one pass. False if reading Hyperliquid failed (worth a quick retry)."""
         async with lock:
             try:
                 r = await asyncio.to_thread(engine.run_once, trigger)
-                log.info("pass %s fresh=%s events=%d intents=%d fills=%d errors=%d reduce_only=%s", trigger,
-                         r.fresh, len(r.events), len(r.intents), len(r.fills), len(r.errors), r.reduce_only)
+            except ReadError as e:
+                log.warning("pass %s: reading Hyperliquid failed: %s", trigger, e)
+                api_down.failed(time.monotonic(), f"⚠️ Can't reach Hyperliquid ({e}). Retrying every few "
+                                                  "seconds; nothing gets copied until it's back")
+                return False
             except Exception:  # engine already alerted; keep the loop alive
                 log.exception("pass %s failed", trigger)
+                return True
+            api_down.ok("✅ Hyperliquid is reachable again")
+            log.info("pass %s fresh=%s events=%d intents=%d fills=%d errors=%d reduce_only=%s", trigger,
+                     r.fresh, len(r.events), len(r.intents), len(r.fills), len(r.errors), r.reduce_only)
+            return True
 
     if once:
         await pass_("once")
@@ -87,38 +98,59 @@ async def run(cfg: Config, once: bool) -> None:
     alerts.send(fmt_started(cfg.mode, cfg.network, [(l.name, l.allocation) for l in cfg.leaders],
                             await asyncio.to_thread(start_equity, engine)))
 
+    settling = False  # a leader is mid-burst: polls wait, so the burst becomes one order
+
     async def poller() -> None:
         while not stop.is_set():
             started = loop.time()
-            await pass_("poll")
+            ok = True
+            if settling:
+                log.info("poll skipped: waiting for leader fills to settle")
+            else:
+                ok = await pass_("poll")
+            delay = (next_poll_delay(started, loop.time(), cfg.risk.poll_seconds) if ok
+                     else retry_delay(api_down.fails, cfg.risk.poll_seconds))
             try:
-                await asyncio.wait_for(stop.wait(),
-                                       timeout=next_poll_delay(started, loop.time(), cfg.risk.poll_seconds))
+                await asyncio.wait_for(stop.wait(), timeout=delay)
             except asyncio.TimeoutError:
                 pass
 
     async def fill_consumer() -> None:
+        nonlocal settling
         while not stop.is_set():
             leader, fill = await fills.get()
-            await asyncio.sleep(1)  # coalesce a burst of fills into one pass
-            while not fills.empty():
-                fills.get_nowait()
-            log.info("fill from %s: %s %s %s @ %s", leader, fill.get("dir"), fill.get("sz"), fill.get("coin"),
-                     fill.get("px"))
-            await pass_("fill")
+            settling = True
+            try:
+                log.info("fill from %s: %s %s %s @ %s; waiting for more", leader, fill.get("dir"), fill.get("sz"),
+                         fill.get("coin"), fill.get("px"))
+                started = loop.time()
+                n = 1 + await settle_fills(fills, cfg.risk.fill_settle_seconds, cfg.risk.fill_settle_max_seconds,
+                                           loop.time)
+                log.info("%d leader fill(s) settled after %.0fs", n, loop.time() - started)
+                while not await pass_("fill"):
+                    await asyncio.sleep(retry_delay(api_down.fails, cfg.risk.poll_seconds))
+            finally:
+                settling = False
+
+    # Hyperliquid closes websockets every few hours ("Expired") and on network blips; reconnecting is routine,
+    # and the 60s poll covers any gap. Only a feed that stays down is worth a message.
+    feed_down = Outage(alerts.send, after_seconds=300)
 
     async def health() -> None:
         nonlocal watcher
         while not stop.is_set():
-            await asyncio.sleep(30)
-            if not watcher.alive():
-                log.warning("websocket down, reconnecting")
-                await asyncio.to_thread(watcher.stop)
-                try:
-                    watcher = await asyncio.to_thread(new_watcher)
-                    alerts.send("🔌 Websocket reconnected (the 60s poll covered the gap)")
-                except Exception as e:  # noqa: BLE001
-                    log.warning("reconnect failed: %s", e)
+            await asyncio.sleep(10)
+            if watcher.alive():
+                continue
+            log.warning("websocket down, reconnecting")
+            await asyncio.to_thread(watcher.stop)
+            try:
+                watcher = await asyncio.to_thread(new_watcher)
+                feed_down.ok("🔌 Live feed is back")
+            except Exception as e:  # noqa: BLE001
+                log.warning("reconnect failed: %s", short_error(e))
+                feed_down.failed(time.monotonic(), f"🔌 Live feed has been down for 5+ min ({short_error(e)}). "
+                                                   "The 60s check still copies moves, just slower")
 
     tasks = [asyncio.create_task(t()) for t in (poller, fill_consumer, health)]
     tasks += [asyncio.create_task(t()) for t in extra_tasks(cfg, store, alerts, stop)]
@@ -128,6 +160,50 @@ async def run(cfg: Config, once: bool) -> None:
     await asyncio.gather(*tasks, return_exceptions=True)
     await asyncio.to_thread(watcher.stop)
     alerts.send("⏹ Copybot stopped")
+
+
+class Outage:
+    """Alert once when a problem has failed `after_fails` times and lasted `after_seconds`; say so when it clears."""
+
+    def __init__(self, send, after_fails: int = 1, after_seconds: float = 0.0) -> None:
+        self.send = send
+        self.after_fails = after_fails
+        self.after_seconds = after_seconds
+        self.fails = 0
+        self.since: float | None = None
+        self.alerted = False
+
+    def failed(self, now: float, text: str) -> None:
+        self.fails += 1
+        if self.since is None:
+            self.since = now
+        if not self.alerted and self.fails >= self.after_fails and now - self.since >= self.after_seconds:
+            self.alerted = True
+            self.send(text)
+
+    def ok(self, text: str) -> None:
+        if self.alerted:
+            self.send(text)
+        self.fails, self.since, self.alerted = 0, None, False
+
+
+def retry_delay(fails: int, poll_seconds: float) -> float:
+    """After a failed read: 5s, 10s, 20s ... up to the normal poll interval."""
+    return min(5.0 * 2 ** max(0, fails - 1), float(poll_seconds))
+
+
+async def settle_fills(queue: asyncio.Queue, quiet: float, max_wait: float, clock) -> int:
+    """Drain more leader fills until none arrive for `quiet` seconds or `max_wait` passed. Returns how many."""
+    start, n = clock(), 0
+    while True:
+        remaining = min(quiet, start + max_wait - clock())
+        if remaining <= 0:
+            return n
+        try:
+            await asyncio.wait_for(queue.get(), timeout=remaining)
+            n += 1
+        except asyncio.TimeoutError:
+            return n
 
 
 def start_equity(engine: Engine) -> float | None:

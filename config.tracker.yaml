@@ -28,4 +28,6 @@ risk:
   maker_timeout_s: 20
   max_lag_seconds: 120
   poll_seconds: 60
+  fill_settle_seconds: 15         # after a leader fill, wait until he's quiet this long,
+  fill_settle_max_seconds: 45     # (at most this long) then place one order for the total
   kill_switch: false
