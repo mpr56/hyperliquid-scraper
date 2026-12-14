@@ -1,8 +1,9 @@
-"""Paper executor: fills at mid, charges taker fee, ledger persisted in the store."""
+"""Paper executor: fills at mid plus slippage, charges taker fee, ledger persisted in the store."""
 from __future__ import annotations
 
 import json
 import time
+from typing import Callable
 
 from executor import Fill
 from sizing import OrderIntent
@@ -13,9 +14,11 @@ _KEY = "paper_ledger"
 
 
 class PaperExecutor:
-    def __init__(self, store: Store, start_equity: float, taker_fee: float = 0.00045) -> None:
+    def __init__(self, store: Store, start_equity: float, taker_fee: float = 0.00045,
+                 slippage_bps: Callable[[str], float] = lambda coin: 0.0) -> None:
         self.store = store
         self.taker_fee = taker_fee
+        self.slippage_bps = slippage_bps  # coin -> bps paid on every fill (buys above mid, sells below)
         raw = store.meta_get(_KEY)
         if raw:
             d = json.loads(raw)
@@ -31,7 +34,12 @@ class PaperExecutor:
         self.store.meta_set(_KEY, json.dumps({"cash": self.cash, "pos": self.pos, "stops": self.stops,
                                               "marks": self.marks}))
 
+    def _slipped(self, coin: str, size: float, px: float) -> float:
+        bps = self.slippage_bps(coin)
+        return px * (1 + bps / 10_000) if size > 0 else px * (1 - bps / 10_000)
+
     def _fill(self, coin: str, size: float, px: float) -> Fill:
+        px = self._slipped(coin, size, px)
         fee = abs(size) * px * self.taker_fee
         self.cash -= fee
         p = self.pos.get(coin)

@@ -5,7 +5,7 @@ from sizing import OrderIntent
 from state import AccountSnapshot, Market, Position
 
 ACCT = "0x" + "a" * 40
-ETH = Market("ETH", 4, 3000.0, 1e9, 25)
+ETH = Market("ETH", 4, 3000.0, 1e9, 25, 2e9)
 
 
 def ok(status):

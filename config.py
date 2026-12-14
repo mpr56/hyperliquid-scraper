@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, Mapping
 
 import yaml
@@ -25,7 +25,6 @@ class RiskConfig:
     max_total_exposure: float
     max_position_share: float | None
     min_order_usd: float
-    drift_threshold: float
     own_stop_loss: float
     daily_loss_kill: float
     min_open_interest_usd: float
@@ -37,6 +36,12 @@ class RiskConfig:
     kill_switch: bool
     fill_settle_seconds: float = 15.0      # after a leader fill, wait until he's been quiet this long...
     fill_settle_max_seconds: float = 45.0  # ...but no longer than this, then trade the total once
+    max_leader_exposure: float | None = None       # x that leader's slice of your equity; None = off
+    max_order_share_of_volume: float | None = None  # skip an increase bigger than this share of 24h volume
+    paper_slippage_bps: dict[str, float] = field(default_factory=dict)  # coin -> bps, plus "default"
+
+    def slippage_bps(self, coin: str) -> float:
+        return float(self.paper_slippage_bps.get(coin, self.paper_slippage_bps.get("default", 0.0)))
 
 
 @dataclass(frozen=True)
@@ -66,7 +71,6 @@ def _risk(r: dict) -> RiskConfig:
         max_total_exposure=float(r["max_total_exposure"]),
         max_position_share=None if share is None else float(share),
         min_order_usd=float(r["min_order_usd"]),
-        drift_threshold=float(r["drift_threshold"]),
         own_stop_loss=float(r["own_stop_loss"]),
         daily_loss_kill=float(r["daily_loss_kill"]),
         min_open_interest_usd=float(r["min_open_interest_usd"]),
@@ -78,7 +82,14 @@ def _risk(r: dict) -> RiskConfig:
         kill_switch=bool(r.get("kill_switch", False)),
         fill_settle_seconds=float(r.get("fill_settle_seconds", 15)),
         fill_settle_max_seconds=float(r.get("fill_settle_max_seconds", 45)),
+        max_leader_exposure=_opt_float(r.get("max_leader_exposure")),
+        max_order_share_of_volume=_opt_float(r.get("max_order_share_of_volume")),
+        paper_slippage_bps={str(k): float(v) for k, v in (r.get("paper_slippage_bps") or {}).items()},
     )
+
+
+def _opt_float(v) -> float | None:
+    return None if v is None else float(v)
 
 
 def load_config(path: str) -> Config:

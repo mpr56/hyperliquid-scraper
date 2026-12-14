@@ -22,10 +22,10 @@ def cfg():
 @pytest.fixture
 def markets():
     return {
-        "BTC": Market("BTC", 5, 50000.0, 2e9, 40),
-        "ETH": Market("ETH", 4, 3000.0, 1e9, 25),
-        "HYPE": Market("HYPE", 2, 30.0, 5e8, 10),
-        "TINY": Market("TINY", 0, 0.01, 1e6, 3),
+        "BTC": Market("BTC", 5, 50000.0, 2e9, 40, 3e9),
+        "ETH": Market("ETH", 4, 3000.0, 1e9, 25, 2e9),
+        "HYPE": Market("HYPE", 2, 30.0, 5e8, 10, 5e8),
+        "TINY": Market("TINY", 0, 0.01, 1e6, 3, 1e5),
     }
 
 

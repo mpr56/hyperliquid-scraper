@@ -62,8 +62,8 @@ def short_error(e: BaseException) -> str:
 
 
 # --- message formatting ---------------------------------------------------------------------------
-# One Telegram message per leader move: what the leader did, then what we did about it.
-#   🟢 we added exposure   🔴 we reduced it   ⚪ nothing traded
+# One Telegram message per coin per pass: what the leader did, what his copy became, what we traded.
+#   🟢 the leader added exposure   🔴 he reduced it   ⚪ we traded nothing for it
 
 
 @dataclass(frozen=True)
@@ -135,6 +135,14 @@ def _leader_grew(ev: CopyEvent) -> bool:
     return now != 0 and (prev == 0 or (prev > 0) != (now > 0) or abs(now) > abs(prev))
 
 
+def _flipped(a: float, b: float) -> bool:
+    return a != 0 and b != 0 and (a > 0) != (b > 0)
+
+
+def _held(sz: float) -> str:
+    return f"{side(sz)} {num(abs(sz))}" if sz else "flat"
+
+
 def _headline(ev: CopyEvent) -> str:
     prev, now, c = ev.leader_prev, ev.leader_now, ev.coin
     if prev == 0:
@@ -151,7 +159,7 @@ def _headline(ev: CopyEvent) -> str:
 def _him(m: Move, mid: float | None) -> str:
     ev = m.event
     prev, now, c = ev.leader_prev, ev.leader_now, ev.coin
-    if prev != 0 and now != 0 and (prev > 0) != (now > 0):
+    if _flipped(prev, now):
         line = f"Him: {side(prev)} {num(abs(prev))} → {side(now)} {num(abs(now))} {c}"
         added = abs(now)
     else:
@@ -164,12 +172,22 @@ def _him(m: Move, mid: float | None) -> str:
     return line
 
 
-def _you(o: Outcome | None, kind: str, coin: str, mid: float | None, min_order_usd: float,
-         drift: float) -> str:
+def _his_copy(ev: CopyEvent) -> str | None:
+    """How this move changed his copy target (before netting with other leaders and before caps)."""
+    before, after, c = ev.target_before, ev.target_after, ev.coin
+    if after == before:
+        return None
+    if _flipped(before, after):
+        return f"His copy: {_held(before)} → {_held(after)} {c}"
+    delta = after - before
+    signed = ("+" if delta > 0 else "") + num(delta)
+    return f"His copy: {signed} {c}, closed" if after == 0 else f"His copy: {signed} {c} {side(after)}"
+
+
+def _you(o: Outcome | None, kind: str, coin: str, mid: float | None, min_order_usd: float) -> str:
     if o is not None and o.fill is not None:
-        f, before = o.fill, o.before
-        reducing = before != 0 and (f.size > 0) != (before > 0) and abs(f.size) <= abs(before) * (1 + 1e-9)
-        verb = ("bought back" if reducing else "bought") if f.size > 0 else ("sold" if reducing else "sold short")
+        f = o.fill
+        verb = "bought" if f.size > 0 else "sold"
         line = f"You: {verb} {num(abs(f.size))} {coin} @ {price(f.px)} = {usd(abs(f.size) * f.px)}"
         return line + "".join(f"\nNote: {n}" for n in o.notes)
     if o is not None and o.problem:
@@ -185,35 +203,45 @@ def _you(o: Outcome | None, kind: str, coin: str, mid: float | None, min_order_u
         if s.reason == "below_min":
             amount = f"would be {usd(abs(s.delta) * mid)}" if mid else "is"
             return f"You: skipped, the order {amount} (minimum ${min_order_usd:g})"
-        if s.reason == "rounds_to_zero":
-            return "You: skipped, the order is too small to place"
-        target = o.before + s.delta
-        change = abs(s.delta) / abs(target) if target else 0.0
-        return (f"You: no trade, your overall {coin} position only needs a {pct(change)} change "
-                f"(trades start at {drift:.0%})")
+        return "You: skipped, the order is too small to place"
     return "You: no trade needed"
 
 
+def _net(coin: str, o: Outcome | None, moves: list[Move], others: dict[str, float]) -> str:
+    """Our whole position in the coin, and how this move sits against the other leaders holding it."""
+    before = o.before if o is not None else 0.0
+    after = before + (o.fill.size if o is not None and o.fill is not None else 0.0)
+    ev = moves[-1].event
+    direction = ev.leader_now - ev.leader_prev
+    rel = ", ".join(f"{'offsets' if (direction > 0) != (t > 0) else 'adds to'} {name}"
+                    for name, t in sorted(others.items()))
+    change = f"{_held(before)} → {_held(after)}" if after != before else f"{_held(before)}, unchanged"
+    return f"Net {coin}: {change} ({rel})"
+
+
 def fmt_moves(moves: list[Move], outcome: Outcome | None, mid: float | None, mode: str,
-              min_order_usd: float = 10, drift: float = 0.15, balance: float | None = None) -> str:
-    """One message for one coin: every leader move on it this pass, then what we did (not in tracker mode)."""
+              min_order_usd: float = 10, balance: float | None = None,
+              others: dict[str, float] | None = None) -> str:
+    """One message for one coin: every leader move on it this pass, then what we did (not in tracker mode).
+
+    others: copy targets of leaders who hold this coin but didn't move it this pass (for the Net line).
+    """
     coin = moves[0].event.coin
-    if mode == "tracker":
-        dot = "🟢" if _leader_grew(moves[0].event) else "🔴"
-    elif outcome is not None and outcome.fill is not None:
-        before, after = outcome.before, outcome.before + outcome.fill.size
-        grew = after != 0 and (before == 0 or (before > 0) != (after > 0) or abs(after) > abs(before))
-        dot = "🟢" if grew else "🔴"
-    else:
-        dot = "⚪"
+    copied = mode == "tracker" or (outcome is not None and outcome.fill is not None)
+    dot = ("🟢" if _leader_grew(moves[0].event) else "🔴") if copied else "⚪"
     lines = []
     for i, m in enumerate(moves):
         head = f"{m.leader} {_headline(m.event)}"
         if i == 0:
-            head = f"{dot} {head}" + (" (not copied)" if dot == "⚪" and mode != "tracker" else "")
+            head = f"{dot} {head}" + (" (not copied)" if not copied else "")
         lines += [head, _him(m, mid)]
+        if mode != "tracker" and (copy := _his_copy(m.event)):
+            lines.append(copy)
     if mode != "tracker":
-        lines.append(_you(outcome, moves[-1].event.kind, coin, mid, min_order_usd, drift))
+        lines.append(_you(outcome, moves[-1].event.kind, coin, mid, min_order_usd))
+        others = {n: t for n, t in (others or {}).items() if t}
+        if others:
+            lines.append(_net(coin, outcome, moves, others))
         if outcome is not None and outcome.fill is not None and balance is not None:
             lines.append(f"{'Paper balance' if mode == 'paper' else 'Balance'}: {usd(balance)}")
     return "\n".join(lines)
@@ -222,7 +250,7 @@ def fmt_moves(moves: list[Move], outcome: Outcome | None, mid: float | None, mod
 def fmt_fill(mode: str, f: Fill, before: float, balance: float | None) -> str:
     """A fill with no leader move behind it this pass (rebalance or a retried order)."""
     o = Outcome(before=before, fill=f)
-    you = _you(o, "", f.coin, f.px, 0, 0).removeprefix("You: ")
+    you = _you(o, "", f.coin, f.px, 0).removeprefix("You: ")
     text = f"🔁 {f.coin} rebalanced: {you}"
     if balance is not None:
         text += f"\n{'Paper balance' if mode == 'paper' else 'Balance'}: {usd(balance)}"

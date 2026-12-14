@@ -2,6 +2,7 @@ from dataclasses import replace
 
 import pytest
 
+from config import load_config
 from engine import Engine, ReadError
 from paper import PaperExecutor
 from state import AccountSnapshot, Market, Position
@@ -12,21 +13,27 @@ NAVIER = "0xd9012a0c82242b04ee09e45e98b24903f982d975"
 
 class FakeReader:
     def __init__(self):
-        self.sizes = {}
+        self.sizes = {}  # every leader's positions, unless `by_address` has his own
+        self.by_address = {}
         self.equity = 4e6
+        self.pnl = {}  # address -> all-time PnL
         self.mids = {"BTC": 50000.0, "ETH": 3000.0}
+        self.oi = {}
+        self.volume = {}
         self.fail = False
 
     def account(self, address):
         if self.fail:
             raise ConnectionError("api down")
-        pos = {c: Position(c, s, 1.0, 0.0) for c, s in self.sizes.items() if s}
-        return AccountSnapshot(address, self.equity, pos, 0)
+        sizes = self.by_address.get(address, self.sizes)
+        pos = {c: Position(c, s, 1.0, 0.0) for c, s in sizes.items() if s}
+        return AccountSnapshot(address, self.equity, pos, 0, self.pnl.get(address))
 
     def markets(self):
         if self.fail:
             raise ConnectionError("api down")
-        return {c: Market(c, 5 if c == "BTC" else 4, m, 1e9, 40) for c, m in self.mids.items()}
+        return {c: Market(c, 5 if c == "BTC" else 4, m, self.oi.get(c, 1e9), 40, self.volume.get(c, 1e10))
+                for c, m in self.mids.items()}
 
 
 class RecAlerts:
@@ -48,8 +55,7 @@ class Clock:
         self.t += int(seconds * 1000)
 
 
-@pytest.fixture
-def env(cfg, tmp_path):
+def make_env(cfg, tmp_path):
     cfg = replace(cfg, kill_file=str(tmp_path / "KILL"))
     store = Store(":memory:")
     reader = FakeReader()
@@ -58,13 +64,34 @@ def env(cfg, tmp_path):
     paper = PaperExecutor(store, cfg.paper_start_equity)
     eng = Engine(cfg, store, reader, paper, alerts, clock)
 
-    def step(sizes, seconds=60, trigger="poll"):
+    def step(sizes=None, seconds=60, trigger="poll", **by_leader):
+        """step({...}) moves every leader to these positions; step(navier={...}, ferall={...}) moves each one."""
         clock.advance(seconds)
-        reader.sizes = dict(sizes)
+        if sizes is not None:
+            reader.sizes = dict(sizes)
+        for name, pos in by_leader.items():
+            reader.by_address[next(l.address for l in cfg.leaders if l.name == name)] = dict(pos)
         return eng.run_once(trigger)
 
+    def set_risk(**kw):
+        eng.cfg = replace(eng.cfg, risk=replace(eng.cfg.risk, **kw))
+
     return {"cfg": cfg, "store": store, "reader": reader, "alerts": alerts, "clock": clock, "paper": paper,
-            "eng": eng, "step": step, "tmp": tmp_path}
+            "eng": eng, "step": step, "tmp": tmp_path, "set_risk": set_risk}
+
+
+@pytest.fixture
+def env(cfg, tmp_path):
+    return make_env(cfg, tmp_path)
+
+
+@pytest.fixture
+def env2(tmp_path):
+    """The repo config as is: navier and ferall at 50% each, $1,000 paper."""
+    return make_env(load_config("config.yaml"), tmp_path)
+
+
+NO_CAPS = {"max_position_share": None, "max_leader_exposure": None}
 
 
 def test_engine_first_pass_baselines(env):
@@ -88,6 +115,7 @@ def test_engine_open_sends_one_combined_message(env):
     env["step"]({"BTC": -69.2, "ETH": 100})
     assert env["alerts"].msgs == ["🟢 navier opened ETH long\n"
                                   "Him: flat → 100 ETH (+$300k, 8% of his account)\n"
+                                  "His copy: +0.005 ETH long\n"
                                   "You: bought 0.005 ETH @ $3,000 = $15.00\n"
                                   "Paper balance: $199.99"]
 
@@ -160,6 +188,7 @@ class FlakyExecutor:
 
 def test_engine_executor_error_isolated_per_coin(env):
     env["eng"].executor = FlakyExecutor(env["paper"], "ETH")
+    env["set_risk"](**NO_CAPS)
     env["step"]({"BTC": -69.2})
     r = env["step"]({"BTC": -149.2, "ETH": 100})
     assert len(r.errors) == 1 and "ETH" in r.errors[0]
@@ -197,6 +226,7 @@ def test_engine_kill_file_reduce_only(env):
 
 
 def test_engine_daily_loss_kill(env):
+    env["set_risk"](**NO_CAPS)
     env["step"]({})
     env["step"]({"ETH": -2000})  # 0.1 ETH short, $300
     env["reader"].mids["ETH"] = 3200.0  # -$20 = -10% of $200 (stop is at 3250, not hit)
@@ -306,3 +336,151 @@ def test_engine_repeat_order_error_alerted_once(env):
     env["step"]({"ETH": 400})
     env["step"]({"ETH": 400})
     assert sum("order failed" in m for m in env["alerts"].msgs) == 1
+
+
+# --- review 2026-12-13 ---------------------------------------------------------------------------------
+# env2: navier and ferall at 50% of $1,000, both leaders at $4M -> k = 1000 * 0.5 / 4e6 = 1.25e-4
+
+
+def test_netted_open_is_copied_and_alert_shows_net(env2):
+    # review tests 1 and 6: ferall's +0.00104 BTC long against navier's -0.0091 short is 13% of the net.
+    # It used to be a drift skip (and its alert a red "bought back"); now it's one buy, green, with a Net line.
+    e = env2
+    e["set_risk"](max_position_share=None)
+    e["step"](navier={}, ferall={})
+    e["step"](navier={"BTC": -72.8}, ferall={})
+    assert e["paper"].positions()["BTC"].szi == pytest.approx(-0.0091)
+    e["alerts"].msgs.clear()
+    r = e["step"](navier={"BTC": -72.8}, ferall={"BTC": 8.32})
+    assert [(i.coin, i.size) for i in r.intents] == [("BTC", 0.00104)]
+    assert r.skips == []
+    assert e["paper"].positions()["BTC"].szi == pytest.approx(-0.00806)
+    lines = e["alerts"].msgs[0].splitlines()
+    assert lines[:5] == ["🟢 ferall opened BTC long",
+                         "Him: flat → 8.32 BTC (+$416k, 10% of his account)",
+                         "His copy: +0.00104 BTC long",
+                         "You: bought 0.00104 BTC @ $50,000 = $52.00",
+                         "Net BTC: short 0.0091 → short 0.00806 (offsets navier)"]
+
+
+def test_open_then_close_leaves_no_crumb(env2):
+    # review test 2: navier's copy is off the size grid (-0.0091012); ferall opens -0.0020904 then closes.
+    # Truncating each order left 0.00001 BTC behind; snapping the target trades back exactly what it bought.
+    e = env2
+    e["set_risk"](max_position_share=None)
+    e["step"](navier={}, ferall={})
+    e["step"](navier={"BTC": -72.8096}, ferall={})
+    start = e["paper"].positions()["BTC"].szi
+    assert start == pytest.approx(-0.0091)
+    r = e["step"](navier={"BTC": -72.8096}, ferall={"BTC": -16.7232})
+    assert [(i.coin, i.size) for i in r.intents] == [("BTC", -0.00209)]
+    r = e["step"](navier={"BTC": -72.8096}, ferall={})
+    assert [(i.coin, i.size) for i in r.intents] == [("BTC", 0.00209)]
+    assert e["paper"].positions()["BTC"].szi == pytest.approx(start, abs=1e-12)
+    r = e["step"](navier={"BTC": -72.8096}, ferall={})
+    assert r.intents == []
+
+
+def test_blocked_add_does_not_fire_later(env):
+    # review test 3: an add on a coin under the open interest floor is skipped for good, not saved for later
+    e = env
+    e["step"]({})
+    e["reader"].oi["ETH"] = 1e6  # under the $2M floor
+    e["alerts"].msgs.clear()
+    r = e["step"]({"ETH": 400})
+    assert r.intents == []
+    assert e["store"].load_copy_state("navier")["ETH"].target == 0
+    assert e["alerts"].msgs[0].splitlines()[0] == "⚪ navier opened ETH long (not copied)"
+    assert e["alerts"].msgs[0].splitlines()[-1].startswith("You: skipped, market too thin ($1M open interest")
+    e["reader"].oi["ETH"] = 1e9  # market recovers: nothing to catch up on
+    r = e["step"]({"ETH": 400})
+    assert r.intents == [] and "ETH" not in e["paper"].positions()
+    r = e["step"]({"ETH": 600})  # his next add is copied, and only that add
+    assert [(i.coin, round(i.size, 6)) for i in r.intents] == [("ETH", 0.01)]
+    skips = e["store"].skips_between(0, 2**62)
+    assert [(s["coin"], s["reason"]) for s in skips] == [("ETH", "thin_market")]
+
+
+def test_add_during_kill_file_is_dropped(env):
+    e = env
+    e["step"]({})
+    e["step"]({"ETH": 100})
+    (e["tmp"] / "KILL").write_text("")
+    r = e["step"]({"ETH": 200})
+    assert r.reduce_only and r.intents == []
+    (e["tmp"] / "KILL").unlink()
+    r = e["step"]({"ETH": 200})
+    assert r.intents == []  # the add made while reduce-only is gone, not opened now at a new price
+    assert e["paper"].positions()["ETH"].szi == pytest.approx(0.005)
+
+
+def test_increase_too_big_for_daily_volume_is_dropped(env):
+    e = env
+    e["step"]({})
+    e["reader"].volume["ETH"] = 50_000  # 0.1% of it is $50; the copy would be $60
+    r = e["step"]({"ETH": 400})
+    assert r.intents == []
+    assert [s["reason"] for s in e["store"].skips_between(0, 2**62)] == ["order_too_big"]
+
+
+def test_leader_cap_scales_his_copy_to_his_slice(env2):
+    # review test 4: navier goes 2.4x his account -> his copy is scaled to 1.0x of his $500 slice
+    e = env2
+    e["set_risk"](max_position_share=None)
+    e["step"](navier={}, ferall={})
+    e["alerts"].msgs.clear()
+    r = e["step"](navier={"BTC": -192.0}, ferall={})  # $9.6M = 2.4x of $4M; raw copy -0.024 BTC = $1,200
+    assert [(i.coin, i.size) for i in r.intents] == [("BTC", -0.01)]  # $500
+    assert "His copy: -0.01 BTC short" in e["alerts"].msgs[0]
+    assert "Note: navier's copy cut to 42% of this move by your 1x per-leader cap" in e["alerts"].msgs[0]
+    assert [s["reason"] for s in e["store"].skips_between(0, 2**62)] == ["leader_cap"]
+    assert e["store"].load_copy_state("navier")["BTC"].target == pytest.approx(-0.01)
+
+
+def test_leader_cap_does_not_trade_on_price_moves(env2):
+    # capped at his slice, a 3% BTC rise must not buy back (the cap applies when he trades, not on price)
+    e = env2
+    e["set_risk"](max_position_share=None)
+    e["step"](navier={}, ferall={})
+    e["step"](navier={"BTC": -192.0}, ferall={})
+    e["reader"].mids["BTC"] = 51500.0  # under the stop at 54,167
+    r = e["step"](navier={"BTC": -192.0}, ferall={})
+    assert r.intents == []
+    r = e["step"](navier={"BTC": -230.0}, ferall={})  # he adds while over his cap: nothing more is copied
+    assert r.intents == []
+    r = e["step"](navier={"BTC": -115.0}, ferall={})  # he halves: we halve
+    assert [(i.coin, i.size) for i in r.intents] == [("BTC", 0.005)]
+
+
+def test_coin_cap_is_on(env2):
+    e = env2
+    e["step"](navier={}, ferall={})
+    r = e["step"](navier={"BTC": -192.0}, ferall={})
+    assert [(i.coin, i.size) for i in r.intents] == [("BTC", -0.006)]  # 30% of $1,000
+
+
+def test_stale_and_locked_skips_are_logged(env):
+    e = env
+    e["step"]({})
+    e["step"]({"ETH": 400}, seconds=600)
+    reasons = [s["reason"] for s in e["store"].skips_between(0, 2**62)]
+    assert reasons == ["stale"]
+
+
+def test_events_record_the_mid_and_sleeves_track_pnl(env):
+    e = env
+    e["step"]({})
+    e["step"]({"ETH": 400})  # copy +0.02 ETH at 3000
+    e["reader"].mids["ETH"] = 3100.0
+    e["step"]({"ETH": 200})  # trim to 0.01 at 3100: +$1 realised, +$1 open
+    rows = e["store"]._query("SELECT kind, px FROM copy_events ORDER BY time_ms")
+    assert [(r["kind"], r["px"]) for r in rows] == [("open", 3000.0), ("trim", 3100.0)]
+    series = e["store"].equity_series("sleeve:navier", 0, 2**62)
+    assert [round(v, 6) for _, v in series] == [0.0, 0.0, 2.0]
+
+
+def test_leader_pnl_is_recorded(env):
+    e = env
+    e["reader"].pnl[e["cfg"].leaders[0].address] = 1234.5
+    e["step"]({})
+    assert e["store"].equity_series("pnl:navier", 0, 2**62)[-1][1] == 1234.5

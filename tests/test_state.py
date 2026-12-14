@@ -37,3 +37,19 @@ def test_parse_markets():
     assert btc.mid > 0
     low = [m for m in markets.values() if m.coin not in ("BTC", "ETH", "HYPE")]
     assert low and low[0].open_interest_usd < 50e6
+
+
+def test_markets_have_day_volume():
+    markets = parse_markets(_load("meta_and_asset_ctxs.json"))
+    assert markets["BTC"].day_volume_usd > 1e8
+
+
+def test_account_pnl_comes_from_all_time_window():
+    us = _load("navier_user_state.json")
+    pf = _load("navier_portfolio.json")
+    assert parse_account(NAVIER, us, pf).pnl is None  # fixture has only "day"
+    day = dict(pf)["day"]
+    all_time = {"accountValueHistory": day["accountValueHistory"],
+                "pnlHistory": [[1, "0.0"], [2, "7197343.11"]], "vlm": "0"}
+    snap = parse_account(NAVIER, us, pf + [["allTime", all_time]])
+    assert snap.pnl == pytest.approx(7197343.11)

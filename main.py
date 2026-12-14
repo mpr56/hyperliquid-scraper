@@ -37,7 +37,7 @@ def build(cfg: Config):
     if cfg.mode == "tracker":
         executor = None
     elif cfg.mode == "paper":
-        executor = PaperExecutor(store, cfg.paper_start_equity)
+        executor = PaperExecutor(store, cfg.paper_start_equity, slippage_bps=cfg.risk.slippage_bps)
     else:
         require_live_secrets(secrets)
         from executor import build_live_executor
@@ -235,7 +235,7 @@ def extra_tasks(cfg: Config, store: Store, alerts: Alerts, stop: asyncio.Event) 
             await asyncio.sleep(seconds_until_next_report(datetime.now(timezone.utc)))
             yesterday = datetime.now(timezone.utc).date() - timedelta(days=1)
             try:
-                alerts.send(build_report(store, yesterday, [l.name for l in cfg.leaders], cfg.mode))
+                alerts.send(build_report(store, yesterday, [(l.name, l.allocation) for l in cfg.leaders], cfg.mode))
             except Exception:  # noqa: BLE001
                 log.exception("daily report failed")
 

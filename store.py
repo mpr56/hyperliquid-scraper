@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS leader_positions (
   leader TEXT NOT NULL, time_ms INTEGER NOT NULL, equity REAL, coin TEXT, szi REAL, entry_px REAL, upnl REAL);
 CREATE TABLE IF NOT EXISTS copy_events (
   leader TEXT NOT NULL, time_ms INTEGER NOT NULL, coin TEXT, kind TEXT, leader_prev REAL, leader_now REAL,
-  target_before REAL, target_after REAL);
+  target_before REAL, target_after REAL, px REAL);
 CREATE TABLE IF NOT EXISTS orders (
   time_ms INTEGER NOT NULL, mode TEXT, coin TEXT, size REAL, px REAL, fee REAL, reduce_only INTEGER,
   status TEXT, error TEXT);
@@ -39,6 +39,9 @@ class Store:
         self._lock = threading.Lock()
         with self._lock:
             self._db.executescript(_SCHEMA)
+            cols = {r[1] for r in self._db.execute("PRAGMA table_info(copy_events)")}
+            if "px" not in cols:  # databases made before the column existed
+                self._db.execute("ALTER TABLE copy_events ADD COLUMN px REAL")
             self._db.commit()
 
     def _exec(self, sql: str, args: tuple = ()) -> None:
@@ -103,10 +106,12 @@ class Store:
             self._db.executemany("INSERT INTO leader_positions VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
             self._db.commit()
 
-    def record_event(self, leader: str, ev: CopyEvent, time_ms: int) -> None:
-        self._exec("INSERT INTO copy_events VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    def record_event(self, leader: str, ev: CopyEvent, time_ms: int, px: float | None = None) -> None:
+        """px: the coin's mid when the event was seen."""
+        self._exec("INSERT INTO copy_events (leader, time_ms, coin, kind, leader_prev, leader_now, target_before, "
+                   "target_after, px) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                    (leader, time_ms, ev.coin, ev.kind, ev.leader_prev, ev.leader_now, ev.target_before,
-                    ev.target_after))
+                    ev.target_after, px))
 
     def record_order(self, time_ms: int, mode: str, coin: str, size: float, px: float | None, fee: float,
                      reduce_only: bool, status: str, error: str | None) -> None:
@@ -123,10 +128,21 @@ class Store:
         self._exec("INSERT INTO equity VALUES (?, ?, ?)", (time_ms, who, equity))
 
     # --- report queries ---------------------------------------------------
-    def equity_series(self, who: str, start_ms: int, end_ms: int) -> list[tuple[int, float]]:
+    def equity_series(self, who: str, start_ms: int, end_ms: int, with_prior: bool = False) -> list[tuple[int, float]]:
+        """with_prior: also the last point before start_ms, so a day's change starts at its true opening value."""
         rows = self._query("SELECT time_ms, equity FROM equity WHERE who = ? AND time_ms BETWEEN ? AND ? "
                            "ORDER BY time_ms", (who, start_ms, end_ms))
-        return [(r[0], r[1]) for r in rows]
+        out = [(r[0], r[1]) for r in rows]
+        if with_prior:
+            prior = self._query("SELECT time_ms, equity FROM equity WHERE who = ? AND time_ms < ? "
+                                "ORDER BY time_ms DESC LIMIT 1", (who, start_ms))
+            out = [(r[0], r[1]) for r in prior] + out
+        return out
+
+    def ended_before(self, leader: str, coin: str, before_ms: int) -> bool:
+        """Did the leader close or flip `coin` before this time?"""
+        return bool(self._query("SELECT 1 FROM copy_events WHERE leader = ? AND coin = ? AND kind IN ('close', 'flip') "
+                                "AND time_ms < ? LIMIT 1", (leader, coin, before_ms)))
 
     def orders_between(self, start_ms: int, end_ms: int) -> list[dict]:
         rows = self._query("SELECT * FROM orders WHERE time_ms BETWEEN ? AND ? ORDER BY time_ms", (start_ms, end_ms))

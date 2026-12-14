@@ -15,10 +15,12 @@ def test_round_price():
     assert round_price(0.0123456, 0) == 0.012346
 
 
-def test_drift_skip(risk, markets):
-    intents, skips = plan_orders({"BTC": -0.0030}, {"BTC": -0.0028}, markets, risk)
-    assert intents == []
-    assert [(s.coin, s.reason) for s in skips] == [("BTC", "drift")]
+def test_small_change_to_a_big_netted_position_still_trades(risk, markets):
+    # review test 1: ferall's +0.00104 BTC long against Navier's -0.0091 short is only 13% of the net, but it
+    # is a whole new position for ferall's copy: one buy of 0.00104 (was a "drift" skip)
+    intents, skips = plan_orders({"BTC": -0.0091 + 0.00104}, {"BTC": -0.0091}, markets, risk)
+    assert [(i.coin, i.size, i.reduce_only) for i in intents] == [("BTC", 0.00104, True)]
+    assert skips == []
 
 
 def test_below_min_skip(risk, markets):
@@ -63,3 +65,28 @@ def test_rounds_to_zero_skip(risk, markets):
 def test_round_size_ignores_float_noise():
     assert round_size(5e-05 * (-149.2 - -69.2), 5) == -0.004
     assert round_size(0.1 + 0.2, 1) == 0.3
+
+
+def test_open_then_close_returns_exactly_to_start(risk, markets):
+    # review test 2: navier's copy -0.0091012 (off the grid), we hold -0.0091; ferall opens -0.0020904, then closes
+    navier = -0.0091012
+    intents, _ = plan_orders({"BTC": navier - 0.0020904}, {"BTC": -0.0091}, markets, risk)
+    assert [i.size for i in intents] == [-0.00209]
+    held = -0.0091 + intents[0].size  # float noise included, as the paper ledger would hold it
+    intents, _ = plan_orders({"BTC": navier}, {"BTC": held}, markets, risk)
+    assert [i.size for i in intents] == [0.00209]
+    assert held + intents[0].size == pytest.approx(-0.0091, abs=1e-15)
+
+
+def test_snap_rounds_to_nearest():
+    from sizing import snap
+
+    assert snap(-0.0020904, 5) == -0.00209
+    assert snap(0.0020888, 5) == 0.00209
+    assert snap(-0.0111916, 5) == -0.01119
+    assert snap(0.000004, 5) == 0.0
+
+
+def test_target_that_snaps_to_zero_closes_what_is_held(risk, markets):
+    intents, _ = plan_orders({"BTC": 0.000004}, {"BTC": 0.00001}, markets, risk)
+    assert [(i.size, i.reduce_only) for i in intents] == [(-0.00001, True)]

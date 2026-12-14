@@ -17,12 +17,14 @@ risk:
   scale: 1.0
   max_leverage: 3                 # cross
   max_total_exposure: 1.5         # x equity
-  max_position_share: null        # per-coin cap as share of equity; null = off
+  max_leader_exposure: 1.0        # x that leader's slice of your equity (allocation x equity); null = off
+  max_position_share: 0.3         # per-coin cap as share of equity; null = off
   min_order_usd: 10
-  drift_threshold: 0.15
   own_stop_loss: 0.25             # of entry margin
   daily_loss_kill: 0.10           # of equity, UTC day
-  min_open_interest_usd: 50000000
+  min_open_interest_usd: 2000000  # dead-coin floor only
+  max_order_share_of_volume: 0.001  # skip an increase bigger than this share of the coin's 24h volume
+  paper_slippage_bps: {BTC: 3, ETH: 3, default: 15}  # paper fills at mid +/- this
   coin_blocklist: []
   coin_allowlist: []              # empty = all
   maker_timeout_s: 20

@@ -66,3 +66,19 @@ def test_claim_mode_refuses_other_mode():
     s.claim_mode("paper")  # same mode again is fine
     with pytest.raises(ValueError, match="paper"):
         s.claim_mode("live")
+
+
+def test_old_database_gets_px_column(tmp_path):
+    import sqlite3
+
+    from copy_model import CopyEvent
+
+    db = str(tmp_path / "old.db")
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE copy_events (leader TEXT NOT NULL, time_ms INTEGER NOT NULL, coin TEXT, kind TEXT, "
+                "leader_prev REAL, leader_now REAL, target_before REAL, target_after REAL)")
+    con.commit()
+    con.close()
+    s = Store(db)
+    s.record_event("navier", CopyEvent("BTC", "open", 0.0, -1.0, 0.0, -0.001), 5, 50000.0)
+    assert s._query("SELECT px FROM copy_events")[0][0] == 50000.0

@@ -24,8 +24,8 @@ def main() -> None:
             low_oi_added = low_oi_added or asset["name"] not in KEEP
             universe.append(asset)
             kept_ctx.append(ctx)
-    # portfolio: keep only the "day" series to keep the fixture small
-    portfolio = [p for p in portfolio if p[0] == "day"]
+    # portfolio: keep only the "day" (equity) and "allTime" (PnL) series to keep the fixture small
+    portfolio = [p for p in portfolio if p[0] in ("day", "allTime")]
     for name, data in (
         ("navier_user_state", user_state),
         ("navier_portfolio", portfolio),

@@ -33,7 +33,12 @@ def test_load_repo_config_defaults():
     assert cfg.mode == "paper"
     assert cfg.network == "mainnet"
     assert cfg.risk.max_leverage == 3
-    assert cfg.risk.max_position_share is None
+    assert cfg.risk.max_position_share == 0.3
+    assert cfg.risk.max_leader_exposure == 1.0
+    assert cfg.risk.min_open_interest_usd == 2_000_000
+    assert cfg.risk.max_order_share_of_volume == 0.001
+    assert cfg.risk.slippage_bps("BTC") == 3 and cfg.risk.slippage_bps("XMR") == 15
+    assert not hasattr(cfg.risk, "drift_threshold")
     assert cfg.risk.min_order_usd == 10
     assert cfg.risk.max_lag_seconds == 120
     assert cfg.paper_start_equity == 1000

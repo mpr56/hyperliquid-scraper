@@ -46,9 +46,9 @@ Without these, alerts only go to the log.
 
 1. **`tracker`**: logs every Navier fill and position change and sends alerts. Needs no keys.
    `python main.py --config config.tracker.yaml`
-2. **`paper`** (default) — simulated fills at mid price with the taker fee charged, starting from
-   `paper_start_equity` ($1,000). Run it 1–2 weeks. Each morning (00:05 UTC) the daily report compares your paper PnL
-   with Navier's change and lists skipped trades. `python main.py`
+2. **`paper`** (default) — simulated fills at mid plus `paper_slippage_bps`, with the taker fee charged, starting
+   from `paper_start_equity` ($1,000). Run it 1–2 weeks. Each morning (00:05 UTC) the daily report compares your
+   paper PnL, per leader, with each leader's own PnL and lists skipped trades. `python main.py`
 3. **`live`** — real orders. Only after paper looks right:
    1. Fund the account with $200–$500 USDC.
    2. On app.hyperliquid.xyz -> **API** -> create an API (agent) wallet and approve it from your main wallet.
@@ -71,25 +71,68 @@ use a fresh `db_path`.
 | `scale` | 1.0 | 0.5 halves every copy |
 | `max_leverage` | 3 (cross) | set per coin before the first order |
 | `max_total_exposure` | 1.5 | total notional cap, x equity; only scales *increases* |
-| `max_position_share` | null (off) | optional per-coin cap; off so copies match his percentages (BTC ≈ 88% of his equity) |
+| `max_leader_exposure` | 1.0 | cap on one leader's whole copy, x his slice (`allocation` x equity). Applied when he opens or adds: the part past the cap is skipped for good, and nothing is trimmed on price moves |
+| `max_position_share` | 0.3 | per-coin cap, share of equity |
 | `min_order_usd` | 10 | Hyperliquid minimum; smaller changes are skipped and logged (full closes always go) |
-| `drift_threshold` | 0.15 | don't rebalance unless >15% off target |
 | `own_stop_loss` | 0.25 | exchange-side stop at −25% of entry margin (≈ 8.3% price move at 3x). After it fires the coin stays locked until Navier closes or flips |
 | `daily_loss_kill` | 0.10 | −10% on the UTC day -> reduce-only until tomorrow |
-| `min_open_interest_usd` | 50M | thinner markets: no new exposure |
+| `min_open_interest_usd` | 2M | dead-coin floor: no new exposure below it |
+| `max_order_share_of_volume` | 0.001 | skip an increase bigger than 0.1% of the coin's 24h volume |
+| `paper_slippage_bps` | BTC/ETH 3, default 15 | paper fills at mid ± this (paper mode only) |
 | `coin_blocklist` / `coin_allowlist` | empty | |
 | `maker_timeout_s` | 20 | post-only at the touch first, then IOC market for the rest |
 | `max_lag_seconds` | 120 | see "won't chase" above |
 | `kill_switch` | false | true = reduce-only |
 
+Sizes: each leader's copy target is snapped to the coin's size grid before trading, so a copy that is opened and
+later closed trades back exactly what it bought. There is no drift threshold: targets only move when a leader trades,
+so the $10 minimum is the only filter.
+
+**Blocked means skipped for good.** An open or add on a coin that is blocked at the time (thin market, too big
+for its volume, blocklist, reduce-only mode) is dropped from that leader's copy. It is not saved up and opened
+later at a different price when the coin unblocks.
+
 **Emergency stop:** `touch KILL` in the bot's directory. The bot goes reduce-only: it still follows Navier's
-trims and closes but never adds. Delete the file to resume. To flatten everything, close positions in the
+trims and closes but never adds, and adds made meanwhile are not caught up later. Delete the file to resume. To flatten everything, close positions in the
 Hyperliquid UI and stop the service.
 
 ## Daily report
 
-Sent to Telegram at 00:05 UTC. Run by hand with `python report.py [--date YYYY-MM-DD]`. Navier's % change is his
-account value change, so his deposits and withdrawals show up in it.
+Sent to Telegram at 00:05 UTC. Run by hand with `python report.py [--date YYYY-MM-DD]`.
+
+```
+Daily report 2026-12-10 (UTC) · paper
+You: $991.06 → $1,029.11 (+3.84%)
+  navier sleeve: +$31.20 (+6.3%) · his PnL +22.9%*
+  ferall sleeve: +$6.85 (+1.4%) · his PnL +2.9%
+  * includes positions held before the bot started
+Orders: 3 filled · fees $0.11
+Skipped: XMR thin_market x1 · ZEC rounds_to_zero x1
+```
+
+- **Sleeve**: a virtual book holding exactly that leader's copy targets at mid, with no caps, netting with other
+  leaders, rounding or fees. The % is of his slice of your equity. The gap to "You" is what caps, minimums and fees
+  cost.
+- **His PnL**: the change in his all-time PnL divided by his equity at the start of the day, so deposits and
+  withdrawals don't count. `*` means he still held positions from before the bot started: they count in his PnL
+  but were never copied (on purpose, to avoid buying into old trades at worse prices).
+- **Skipped** codes: `thin_market`, `order_too_big`, `blocklist`, `not_allowlisted`, `no_market`, `reduce_only`,
+  `leader_cap`, `coin_cap`, `total_cap`, `below_min`, `rounds_to_zero`, `stale`, `locked`.
+
+## Alerts
+
+One message per coin per pass. The dot follows the **leader's** move: 🟢 he added exposure, 🔴 he reduced it,
+⚪ nothing was traded for it. "His copy" is how his move changed his share of your position; "Net" appears when
+another leader holds the same coin and shows your whole position before and after.
+
+```
+🟢 ferall opened BTC long
+Him: flat → 1 BTC (+$47k, 19% of his account)
+His copy: +0.00211 BTC long
+You: bought 0.00211 BTC @ $47,184 = $99.56
+Net BTC: short 0.0091 → short 0.00699 (offsets navier)
+Paper balance: $1,025.97
+```
 
 ## Deploy (always-on server)
 

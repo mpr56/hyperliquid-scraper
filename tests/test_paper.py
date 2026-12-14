@@ -9,7 +9,7 @@ FEE = 0.00045
 
 
 def btc(mid):
-    return Market("BTC", 5, mid, 2e9, 40)
+    return Market("BTC", 5, mid, 2e9, 40, 3e9)
 
 
 def test_open_and_equity():
@@ -79,3 +79,22 @@ def test_ledger_persists():
     px2 = PaperExecutor(store, 999)
     assert px2.positions()["BTC"].szi == -0.003
     assert px2.equity() == pytest.approx(eq)
+
+
+def test_slippage_buys_above_and_sells_below_mid():
+    bps = {"BTC": 3.0}
+    px = PaperExecutor(Store(":memory:"), 1000, slippage_bps=lambda c: bps.get(c, 15.0))
+    buy = px.execute(OrderIntent("BTC", 0.002, False, "open"), btc(50000))
+    assert buy.px == pytest.approx(50015)
+    sell = px.execute(OrderIntent("BTC", -0.002, True, "close"), btc(50000))
+    assert sell.px == pytest.approx(49985)
+    assert px.positions() == {}
+    assert px.equity() == pytest.approx(1000 - 0.002 * 30 - buy.fee - sell.fee)
+    xmr = px.execute(OrderIntent("XMR", -1.0, False, "open"), Market("XMR", 2, 400.0, 5e7, 10, 1e8))
+    assert xmr.px == pytest.approx(399.4)
+
+
+def test_config_slippage_reaches_paper(risk):
+    px = PaperExecutor(Store(":memory:"), 1000, slippage_bps=risk.slippage_bps)
+    assert px.execute(OrderIntent("ETH", 0.01, False, "open"), Market("ETH", 4, 3000.0, 1e9, 25, 2e9)).px == \
+        pytest.approx(3000.9)
